@@ -9,6 +9,7 @@ mod parse;
 mod text;
 
 pub use content::{content_job, filter_by_content, ContentJob, ContentStats};
+pub use parse::parse_rating;
 
 use crate::index::{flags, Entry, Hit, Index, VolumeStore, EXT_OTHER, NONE};
 use parse::{Node, Parsed, Pred};
@@ -95,6 +96,9 @@ pub enum SortKey {
     Created,
     /// By extension, then name.
     Type,
+    /// By the stars of the file's rating; unrated files always come last.
+    /// The ratings are read in a pass of their own (see `crate::rating`).
+    Rating,
 }
 
 impl SortKey {
@@ -106,6 +110,7 @@ impl SortKey {
             "modified" => SortKey::Modified,
             "created" => SortKey::Created,
             "type" => SortKey::Type,
+            "rating" => SortKey::Rating,
             _ => SortKey::Name,
         }
     }
@@ -118,6 +123,7 @@ impl SortKey {
             SortKey::Modified => "modified",
             SortKey::Created => "created",
             SortKey::Type => "type",
+            SortKey::Rating => "rating",
         }
     }
 }
@@ -138,6 +144,16 @@ impl Query {
     /// True when the query looks inside files (`content:`).
     pub fn has_content(&self) -> bool {
         !self.parsed.contents.is_empty()
+    }
+
+    /// True when the query filters by rating (`rating:`, `rated:`).
+    pub fn has_rating(&self) -> bool {
+        !self.parsed.ratings.is_empty()
+    }
+
+    /// The star ranges (inclusive, 0 = unrated) a rating must all be in.
+    pub fn rating_ranges(&self) -> &[(u8, u8)] {
+        &self.parsed.ratings
     }
 
     /// The texts looked for inside files, as typed (lower case unless the
@@ -256,6 +272,7 @@ impl Env<'_> {
             }
             Pred::Attrib(mask) => e.flags & mask == *mask,
             Pred::Content => !e.is_dir() && e.size > 0 && e.size <= parse::CONTENT_MAX_BYTES,
+            Pred::Rating => !e.is_dir(),
             Pred::Root(r) => self.plan.root_lower.starts_with(r.as_str()),
             Pred::Parent(i) => self.plan.parent_slots[*i] == Some(e.parent),
             Pred::Len(min, max) => {
@@ -506,7 +523,8 @@ pub fn sort(index: &Index, hits: &mut [Hit], key: SortKey, ascending: bool, canc
         [main, word(&k[..8]), word(&k[8..])]
     };
     let mut keyed: Vec<(Key, Hit)> = match key {
-        SortKey::Name => hits
+        // Without the ratings at hand (see `sort_by_rating`), by name.
+        SortKey::Name | SortKey::Rating => hits
             .par_iter()
             .map(|h| {
                 let k = name_key::<24>(name_of(*h));
@@ -609,6 +627,46 @@ pub fn sort(index: &Index, hits: &mut [Hit], key: SortKey, ascending: bool, canc
     }
 }
 
+/// Sorts hits by rating. `stars` holds the stars of every hit, in the same
+/// order (0 = unrated). Ascending puts one star first, descending five stars
+/// first; either way unrated files come last, and ties go by name.
+pub fn sort_by_rating(
+    index: &Index,
+    hits: &mut [Hit],
+    stars: &[u8],
+    ascending: bool,
+    cancel: &AtomicBool,
+) {
+    debug_assert_eq!(hits.len(), stars.len());
+    if hits.len() < 2 || hits.len() != stars.len() {
+        return;
+    }
+    let word = |b: &[u8]| u64::from_be_bytes(b.try_into().unwrap());
+    let mut keyed: Vec<([u64; 3], Hit)> = hits
+        .par_iter()
+        .zip(stars.par_iter())
+        .map(|(h, s)| {
+            let rank = match (*s, ascending) {
+                (0, _) => 6u64,
+                (s, true) => s.min(5) as u64,
+                (s, false) => 5 - s.min(5) as u64,
+            };
+            let k = name_key::<16>(index.name(*h));
+            ([rank, word(&k[..8]), word(&k[8..])], *h)
+        })
+        .collect();
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
+    keyed.par_sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| natural_cmp(index.name(a.1), index.name(b.1)).then_with(|| a.1.cmp(&b.1)))
+    });
+    for (dst, (_, h)) in hits.iter_mut().zip(keyed) {
+        *dst = h;
+    }
+}
+
 /// Compares two hits by name the way the results list does (for callers
 /// that merge or check order).
 pub fn compare_names(a: &str, b: &str) -> CmpOrdering {
@@ -679,6 +737,18 @@ pub fn syntax_help() -> Vec<(&'static str, &'static str)> {
         (
             "content:\"total due\" ext:txt;csv",
             "A phrase inside files of these types.",
+        ),
+        (
+            "rating:5   rating:>=4",
+            "Files rated with this many stars (0 to 5), or more, or fewer.",
+        ),
+        (
+            "rating:3..5   rated:",
+            "A range of stars, or any rating at all.",
+        ),
+        (
+            "rating:none   rating:0",
+            "Files without a rating. Ratings are read from the files: narrow the search with other words first.",
         ),
         ("dupe:", "Names that occur more than once."),
         ("empty:", "Folders with nothing in them."),

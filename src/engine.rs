@@ -8,6 +8,7 @@
 use crate::index::{Applied, Change, Excludes, Hit, Index, VolumeKind, VolumeStore};
 use crate::ntfs::{self, Journal};
 use crate::query::{self, Now, SearchOptions, SortKey};
+use crate::rating::{self, RatingStats, Ratings};
 use crate::settings::Settings;
 use crate::watch::{WatchEvent, Watcher};
 use crate::{sys, volumes, walk};
@@ -197,6 +198,8 @@ pub struct SearchResults {
     pub query: Option<Arc<query::Query>>,
     /// How many files were read, when the query looks inside files (`content:`).
     pub content: Option<query::ContentStats>,
+    /// How the ratings were read, when the query filters or sorts by rating.
+    pub rating: Option<RatingStats>,
 }
 
 /// Display data of one result.
@@ -253,6 +256,8 @@ struct SearchSlot {
     state: Mutex<SearchState>,
     wake: Condvar,
     cancel: AtomicBool,
+    /// The user stopped the rating reads: finish with what is known.
+    rating_stop: AtomicBool,
 }
 
 #[derive(Default)]
@@ -269,6 +274,7 @@ struct Shared {
     /// Whether `content:` searches may read files. Off for an engine over a
     /// fixed index (the demo), whose files are invented.
     read_files: AtomicBool,
+    ratings: Arc<Ratings>,
 }
 
 /// Handle to the running engine.
@@ -291,12 +297,19 @@ fn now() -> Now {
 enum Begun {
     /// Finished (`None` when it was cancelled).
     Done(Option<SearchResults>),
-    /// Files have to be read (`content:`) before the search can finish.
-    Read {
+    /// Files have to be read (`content:`, ratings) before the search can
+    /// finish.
+    Slow {
         query: query::Query,
-        job: query::ContentJob,
+        hits: Vec<Hit>,
+        content: Option<query::ContentJob>,
         started: Instant,
     },
+}
+
+/// Does this search need the ratings of its results?
+fn needs_ratings(query: &query::Query, req: &SearchRequest) -> bool {
+    query.has_rating() || req.sort == SortKey::Rating
 }
 
 fn begin_search(index: &Index, req: &SearchRequest, cancel: &AtomicBool) -> Begun {
@@ -313,6 +326,7 @@ fn begin_search(index: &Index, req: &SearchRequest, cancel: &AtomicBool) -> Begu
                 total_bytes: 0,
                 query: None,
                 content: None,
+                rating: None,
             }))
         }
     };
@@ -322,15 +336,104 @@ fn begin_search(index: &Index, req: &SearchRequest, cancel: &AtomicBool) -> Begu
     }
     if query.has_content() {
         let job = query::content_job(index, &query, hits);
-        return Begun::Read {
+        return Begun::Slow {
             query,
-            job,
+            hits: Vec::new(),
+            content: Some(job),
+            started,
+        };
+    }
+    if needs_ratings(&query, req) {
+        return Begun::Slow {
+            query,
+            hits,
+            content: None,
             started,
         };
     }
     Begun::Done(finish_search(
-        index, req, query, hits, None, started, cancel,
+        index,
+        req,
+        query,
+        hits,
+        Extra::default(),
+        started,
+        cancel,
     ))
+}
+
+/// What the slow part of a search found out.
+#[derive(Default)]
+struct Extra {
+    content: Option<query::ContentStats>,
+    rating: Option<RatingStats>,
+    /// Stars of every hit, in order, when they were read.
+    stars: Option<Vec<u8>>,
+}
+
+/// Runs a closure with the index at hand (taking the lock just for that).
+type WithIndex<'a> = dyn Fn(&mut dyn FnMut(&Index)) + 'a;
+
+/// The slow part of a search: reading files (`content:`) and ratings. The
+/// index is only held (through `with_index`) for the moments it is needed,
+/// so it keeps following the drives and the window stays quick.
+#[allow(clippy::too_many_arguments)]
+fn complete_search(
+    with_index: &WithIndex,
+    req: &SearchRequest,
+    query: query::Query,
+    hits: Vec<Hit>,
+    content: Option<query::ContentJob>,
+    started: Instant,
+    read_files: bool,
+    ratings: &Ratings,
+    cancel: &AtomicBool,
+    stop: &AtomicBool,
+) -> Option<SearchResults> {
+    let mut extra = Extra::default();
+    let mut hits = match content {
+        Some(job) => {
+            let (hits, stats) = if read_files {
+                job.run(cancel)
+            } else {
+                job.skip()
+            };
+            extra.content = Some(stats);
+            hits
+        }
+        None => hits,
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    if needs_ratings(&query, req) {
+        let mut job = None;
+        with_index(&mut |idx| job = Some(rating::rating_job(ratings, idx, &hits)));
+        let mut job = job?;
+        let stats = job.run(ratings, cancel, stop);
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let stars = if query.has_rating() {
+            let (kept, stars) = job.filter(hits, query.rating_ranges());
+            hits = kept;
+            stars
+        } else {
+            job.stars()
+        };
+        extra.rating = Some(stats);
+        extra.stars = Some(stars);
+    }
+    let mut query = Some(query);
+    let mut hits = Some(hits);
+    let mut extra = Some(extra);
+    let mut out = None;
+    with_index(&mut |idx| {
+        if let (Some(q), Some(h), Some(x)) = (query.take(), hits.take(), extra.take()) {
+            out = finish_search(idx, req, q, h, x, started, cancel);
+        }
+    });
+    out
 }
 
 /// The last part of a search: totals and sorting.
@@ -339,7 +442,7 @@ fn finish_search(
     req: &SearchRequest,
     query: query::Query,
     mut hits: Vec<Hit>,
-    content: Option<query::ContentStats>,
+    extra: Extra,
     started: Instant,
     cancel: &AtomicBool,
 ) -> Option<SearchResults> {
@@ -349,7 +452,12 @@ fn finish_search(
             .map(|h| index.entry(*h).map(|e| e.size).unwrap_or(0))
             .sum()
     };
-    query::sort(index, &mut hits, req.sort, req.ascending, cancel);
+    match (&extra.stars, req.sort) {
+        (Some(stars), SortKey::Rating) => {
+            query::sort_by_rating(index, &mut hits, stars, req.ascending, cancel)
+        }
+        _ => query::sort(index, &mut hits, req.sort, req.ascending, cancel),
+    }
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
@@ -361,31 +469,52 @@ fn finish_search(
         error: None,
         total_bytes,
         query: Some(Arc::new(query)),
-        content,
+        content: extra.content,
+        rating: extra.rating,
     })
 }
 
-fn run_search(index: &Index, req: &SearchRequest, cancel: &AtomicBool) -> Option<SearchResults> {
+fn run_search(
+    index: &Index,
+    req: &SearchRequest,
+    ratings: &Ratings,
+    cancel: &AtomicBool,
+) -> Option<SearchResults> {
     match begin_search(index, req, cancel) {
         Begun::Done(results) => results,
-        Begun::Read {
+        Begun::Slow {
             query,
-            job,
+            hits,
+            content,
             started,
         } => {
-            let (hits, stats) = job.run(cancel);
-            if cancel.load(Ordering::Relaxed) {
-                return None;
-            }
-            finish_search(index, req, query, hits, Some(stats), started, cancel)
+            let stop = AtomicBool::new(false);
+            complete_search(
+                &|f| f(index),
+                req,
+                query,
+                hits,
+                content,
+                started,
+                !ratings.is_demo(),
+                ratings,
+                cancel,
+                &stop,
+            )
         }
     }
 }
 
 /// Runs one search right now on the calling thread (command line, tests).
+/// Ratings come from the files, through a cache shared by such searches.
 pub fn search_now(index: &Index, req: &SearchRequest) -> SearchResults {
+    search_now_with(index, req, Ratings::shared())
+}
+
+/// [`search_now`] with ratings from `ratings`.
+pub fn search_now_with(index: &Index, req: &SearchRequest, ratings: &Ratings) -> SearchResults {
     let cancel = AtomicBool::new(false);
-    run_search(index, req, &cancel).expect("not cancelled")
+    run_search(index, req, ratings, &cancel).expect("not cancelled")
 }
 
 fn search_thread(index: Arc<RwLock<Index>>, slot: Arc<SearchSlot>, shared: Arc<Shared>) {
@@ -398,6 +527,7 @@ fn search_thread(index: Arc<RwLock<Index>>, slot: Arc<SearchSlot>, shared: Arc<S
                 }
                 if let Some(r) = st.request.take() {
                     slot.cancel.store(false, Ordering::SeqCst);
+                    slot.rating_stop.store(false, Ordering::SeqCst);
                     break r;
                 }
                 st = slot.wake.wait(st).unwrap();
@@ -409,24 +539,27 @@ fn search_thread(index: Arc<RwLock<Index>>, slot: Arc<SearchSlot>, shared: Arc<S
         };
         let results = match begun {
             Begun::Done(results) => results,
-            Begun::Read {
+            Begun::Slow {
                 query,
-                job,
+                hits,
+                content,
                 started,
             } => {
                 // Reading files can take long: the index is not held meanwhile,
                 // so it keeps following the drives and the window stays quick.
-                let (hits, stats) = if shared.read_files.load(Ordering::SeqCst) {
-                    job.run(&slot.cancel)
-                } else {
-                    job.skip()
-                };
-                if slot.cancel.load(Ordering::Relaxed) {
-                    None
-                } else {
-                    let idx = index.read().unwrap();
-                    finish_search(&idx, &req, query, hits, Some(stats), started, &slot.cancel)
-                }
+                let with_index = |f: &mut dyn FnMut(&Index)| f(&index.read().unwrap());
+                complete_search(
+                    &with_index,
+                    &req,
+                    query,
+                    hits,
+                    content,
+                    started,
+                    shared.read_files.load(Ordering::SeqCst),
+                    &shared.ratings,
+                    &slot.cancel,
+                    &slot.rating_stop,
+                )
             }
         };
         if let Some(results) = results {
@@ -445,7 +578,8 @@ impl Engine {
     /// Starts indexing according to `config`. `wake` is called (from
     /// background threads) whenever there is something new to show.
     pub fn start(config: EngineConfig, wake: Box<dyn Fn() + Send + Sync>) -> Engine {
-        let engine = Engine::with_index(Index::default(), wake);
+        let ratings = Arc::new(Ratings::files(config.data_dir.clone()));
+        let engine = Engine::build(Index::default(), wake, ratings);
         engine.shared.read_files.store(true, Ordering::SeqCst);
         let (tx, rx) = channel();
         let manager = Manager {
@@ -468,18 +602,40 @@ impl Engine {
 
     /// An engine over a fixed index: nothing is read from or written to disk
     /// (demo mode, tests).
+    /// Ratings are invented (see [`Ratings::demo`]).
     pub fn with_index(index: Index, wake: Box<dyn Fn() + Send + Sync>) -> Engine {
+        Engine::build(index, wake, Arc::new(Ratings::demo()))
+    }
+
+    /// An engine over a fixed index whose ratings come from `ratings`.
+    pub fn with_index_and_ratings(
+        index: Index,
+        wake: Box<dyn Fn() + Send + Sync>,
+        ratings: Arc<Ratings>,
+    ) -> Engine {
+        Engine::build(index, wake, ratings)
+    }
+
+    fn build(index: Index, wake: Box<dyn Fn() + Send + Sync>, ratings: Arc<Ratings>) -> Engine {
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::from(wake);
+        {
+            let wake = wake.clone();
+            ratings.set_wake(Box::new(move || wake()));
+        }
         let shared = Arc::new(Shared {
             status: Mutex::new(EngineStatus::default()),
             epoch: AtomicU64::new(index.epoch),
-            wake,
+            wake: Box::new(move || wake()),
             read_files: AtomicBool::new(false),
+            ratings: ratings.clone(),
         });
         let index = Arc::new(RwLock::new(index));
+        ratings.start_threads(index.clone());
         let search = Arc::new(SearchSlot {
             state: Mutex::new(SearchState::default()),
             wake: Condvar::new(),
             cancel: AtomicBool::new(false),
+            rating_stop: AtomicBool::new(false),
         });
         let handle = {
             let (index, search, shared) = (index.clone(), search.clone(), shared.clone());
@@ -522,6 +678,22 @@ impl Engine {
         self.search.cancel.store(true, Ordering::SeqCst);
         drop(st);
         self.search.wake.notify_one();
+    }
+
+    /// The rating cache and readers of this engine.
+    pub fn ratings(&self) -> &Arc<Ratings> {
+        &self.shared.ratings
+    }
+
+    /// `(done, total)` while the running search reads ratings.
+    pub fn rating_progress(&self) -> Option<(usize, usize)> {
+        self.shared.ratings.progress()
+    }
+
+    /// Stops the rating reads of the running search: it finishes with the
+    /// ratings read so far (the rest count as unrated).
+    pub fn stop_rating_reads(&self) {
+        self.search.rating_stop.store(true, Ordering::SeqCst);
     }
 
     /// Takes the newest finished results, if any arrived since the last call.
@@ -600,6 +772,7 @@ impl Engine {
         for h in handles {
             let _ = h.join();
         }
+        self.shared.ratings.shutdown();
     }
 }
 
@@ -1108,12 +1281,27 @@ impl Manager {
         }
         let root = self.vols[i].spec.root.clone();
         let mut changed = false;
+        let ratings = self.shared.ratings.clone();
+        let track_ratings = !ratings.is_empty();
         {
             let mut idx = self.index.write().unwrap();
             if let Some(p) = Self::store_pos(&idx, &root) {
                 let store = &mut idx.volumes[p];
                 for c in changes {
-                    match store.apply(c) {
+                    // A file that changed, moved or went away is read again
+                    // the next time its rating is needed.
+                    if track_ratings {
+                        invalidate_ratings(&ratings, store, c);
+                    }
+                    let applied = store.apply(c);
+                    if track_ratings {
+                        if let Change::Upsert { frn, .. } = c {
+                            if let Some(slot) = store.slot_of(*frn) {
+                                ratings.invalidate(&store.path(slot));
+                            }
+                        }
+                    }
+                    match applied {
                         Applied::Ignored => {}
                         Applied::Created(slot) => {
                             changed = true;
@@ -1141,6 +1329,7 @@ impl Manager {
         if changed {
             self.vols[i].dirty = true;
             self.vols[i].last_update = sys::now_unix();
+            self.shared.ratings.index_changed();
             (self.shared.wake)();
         }
         changed
@@ -1170,6 +1359,7 @@ impl Manager {
     /// The program itself removed or renamed `path`: drop it from the index
     /// of volumes that would otherwise only notice at the next rescan.
     fn removed(&mut self, path: &str) {
+        self.shared.ratings.invalidate(path);
         let mut idx = self.index.write().unwrap();
         let mut hit = None;
         for (p, store) in idx.volumes.iter().enumerate() {
@@ -1362,6 +1552,23 @@ impl Manager {
         drop(idx);
         *self.shared.status.lock().unwrap() = status;
         (self.shared.wake)();
+    }
+}
+
+/// Forgets the cached rating of the file a change is about (as it was before
+/// the change).
+fn invalidate_ratings(ratings: &Ratings, store: &VolumeStore, change: &Change) {
+    let slot = match change {
+        Change::Upsert { frn, .. } | Change::Delete { frn } | Change::Meta { frn, .. } => {
+            store.slot_of(*frn)
+        }
+        Change::DeletePath { path } => {
+            ratings.invalidate(path);
+            None
+        }
+    };
+    if let Some(slot) = slot {
+        ratings.invalidate(&store.path(slot));
     }
 }
 

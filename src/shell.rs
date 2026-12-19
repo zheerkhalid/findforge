@@ -40,9 +40,10 @@ use windows::Win32::UI::Shell::{
     SHGFI_USEFILEATTRIBUTES, SHOP_FILEPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, GetIconInfo, SetForegroundWindow,
-    TrackPopupMenuEx, HICON, ICONINFO, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DRAWITEM,
-    WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR,
+    AppendMenuW, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, GetIconInfo, InsertMenuW,
+    SetForegroundWindow, TrackPopupMenuEx, HICON, ICONINFO, MF_BYPOSITION, MF_POPUP, MF_SEPARATOR,
+    MF_STRING, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DRAWITEM, WM_INITMENUPOPUP,
+    WM_MEASUREITEM, WM_MENUCHAR,
 };
 
 fn hwnd(raw: isize) -> HWND {
@@ -288,12 +289,19 @@ pub enum MenuChoice {
     /// "Rename" was chosen: the caller should show its own rename box,
     /// because the shell can only rename inside an Explorer window.
     Rename,
+    /// "Rating" > a number of stars (0 removes the rating).
+    Rating(u8),
 }
+
+/// Command ids of FindForge's own "Rating" submenu (above the shell's range).
+const RATING_BASE: u32 = 0x8000;
 
 /// Shows the real Explorer context menu for `paths` at the mouse position and
 /// runs what the user picks. All items must be in the same folder; items in
 /// other folders than the first are left out.
-pub fn context_menu(window: isize, paths: &[String]) -> Result<MenuChoice, String> {
+///
+/// With `rating`, a "Rating" submenu (0–5 stars) comes first.
+pub fn context_menu(window: isize, paths: &[String], rating: bool) -> Result<MenuChoice, String> {
     ensure_com();
     let Some(first) = paths.first() else {
         return Ok(MenuChoice::None);
@@ -330,6 +338,36 @@ pub fn context_menu(window: isize, paths: &[String]) -> Result<MenuChoice, Strin
             let _ = DestroyMenu(menu);
             return Err(e.to_string());
         }
+        if rating {
+            if let Ok(sub) = CreatePopupMenu() {
+                let labels = [
+                    "★★★★★   5 stars",
+                    "★★★★☆   4 stars",
+                    "★★★☆☆   3 stars",
+                    "★★☆☆☆   2 stars",
+                    "★☆☆☆☆   1 star",
+                    "No rating",
+                ];
+                for (i, label) in labels.iter().enumerate() {
+                    let w = wide(label);
+                    let _ = AppendMenuW(
+                        sub,
+                        MF_STRING,
+                        (RATING_BASE + 5 - i as u32) as usize,
+                        PCWSTR(w.as_ptr()),
+                    );
+                }
+                let title = wide("Rating");
+                let _ = InsertMenuW(
+                    menu,
+                    0,
+                    MF_BYPOSITION | MF_POPUP | MF_STRING,
+                    sub.0 as usize,
+                    PCWSTR(title.as_ptr()),
+                );
+                let _ = InsertMenuW(menu, 1, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
+            }
+        }
         MENU_HANDLERS.with(|h| {
             *h.borrow_mut() = (
                 cm.cast::<IContextMenu2>().ok(),
@@ -352,7 +390,9 @@ pub fn context_menu(window: isize, paths: &[String]) -> Result<MenuChoice, Strin
         let _ = RemoveWindowSubclass(hwnd(window), Some(menu_subclass), 0xF1D0);
         MENU_HANDLERS.with(|h| *h.borrow_mut() = (None, None));
         let mut choice = MenuChoice::None;
-        if picked >= FIRST {
+        if (RATING_BASE..=RATING_BASE + 5).contains(&picked) {
+            choice = MenuChoice::Rating((picked - RATING_BASE) as u8);
+        } else if picked >= FIRST {
             let id = (picked - FIRST) as usize;
             let mut buf = [0u16; 128];
             let verb = if cm
@@ -756,6 +796,6 @@ mod tests {
     fn missing_files_are_reported() {
         assert!(open("C:\\findforge-missing\\nothing.txt").is_err());
         assert!(reveal("C:\\findforge-missing\\nothing.txt").is_err());
-        assert!(context_menu(0, &[]).is_ok());
+        assert!(context_menu(0, &[], false).is_ok());
     }
 }

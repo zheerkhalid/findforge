@@ -24,7 +24,7 @@ pub struct Bookmark {
 /// A column of the results table.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ColumnSetting {
-    /// `name`, `path`, `size`, `modified`, `created`, `type`.
+    /// `name`, `path`, `size`, `modified`, `created`, `type`, `rating`.
     pub id: String,
     pub visible: bool,
     pub width: f32,
@@ -70,6 +70,13 @@ pub struct Settings {
     pub preview: bool,
     pub confirm_delete: bool,
 
+    // ---- Ratings ----------------------------------------------------------------------
+    /// Folders whose ratings are read ahead of time and kept, so rating
+    /// searches there are instant.
+    pub rating_folders: Vec<String>,
+    /// The reading of those ratings is paused.
+    pub rating_keep_paused: bool,
+
     // ---- History, bookmarks, filters ---------------------------------------------------
     pub keep_history: bool,
     pub history: Vec<String>,
@@ -105,6 +112,7 @@ pub fn default_columns() -> Vec<ColumnSetting> {
         ("modified", true, 140.0),
         ("created", false, 140.0),
         ("type", true, 110.0),
+        ("rating", false, 112.0),
     ]
     .into_iter()
     .map(|(id, visible, width)| ColumnSetting {
@@ -138,6 +146,8 @@ impl Default for Settings {
             sort_ascending: true,
             preview: false,
             confirm_delete: true,
+            rating_folders: Vec::new(),
+            rating_keep_paused: false,
             keep_history: true,
             history: Vec::new(),
             bookmarks: Vec::new(),

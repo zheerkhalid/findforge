@@ -1,6 +1,6 @@
 [package]
 name = "findforge"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "Instant file search for Windows: every file name on your drives, found as you type"
 authors = ["Zheer Khalid (https://zheer.dev)"]
@@ -64,6 +64,7 @@ features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ]
 

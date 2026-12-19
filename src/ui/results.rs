@@ -29,6 +29,7 @@ fn column_title(id: &str) -> &'static str {
         "size" => "SIZE",
         "modified" => "DATE MODIFIED",
         "created" => "DATE CREATED",
+        "rating" => "RATING",
         _ => "TYPE",
     }
 }
@@ -40,6 +41,7 @@ fn column_label(id: &str) -> &'static str {
         "size" => "Size",
         "modified" => "Date modified",
         "created" => "Date created",
+        "rating" => "Rating",
         _ => "Type",
     }
 }
@@ -151,6 +153,33 @@ fn fmt_took(ms: f64) -> String {
         format!("{ms:.0} ms")
     } else {
         format!("{:.1} s", ms / 1000.0)
+    }
+}
+
+/// The colour of filled rating stars.
+pub(super) fn star_color(p: &Palette) -> Color32 {
+    if p.dark {
+        Color32::from_rgb(250, 190, 60)
+    } else {
+        Color32::from_rgb(224, 150, 10)
+    }
+}
+
+/// One line about the ratings a search read, when worth saying.
+fn rating_note(r: &crate::rating::RatingStats) -> Option<String> {
+    if r.unread > 0 {
+        Some(format!(
+            "ratings stopped: {} not read (counted as unrated)",
+            util::fmt_count(r.unread as u64)
+        ))
+    } else if r.read > 0 {
+        Some(format!(
+            "read {} {}",
+            util::fmt_count(r.read as u64),
+            if r.read == 1 { "rating" } else { "ratings" }
+        ))
+    } else {
+        None
     }
 }
 
@@ -435,6 +464,104 @@ impl App {
         }
     }
 
+    /// Sets the rating of the selected files (0 removes it), on a worker
+    /// thread; failures are reported when it is done.
+    pub(super) fn set_rating(&mut self, stars: u8) {
+        let hits = self.action_hits();
+        if hits.is_empty() {
+            return;
+        }
+        const LIMIT: usize = 5000;
+        if hits.len() > LIMIT {
+            self.toast(
+                format!(
+                    "Rate at most {} files at once.",
+                    util::fmt_count(LIMIT as u64)
+                ),
+                true,
+            );
+            return;
+        }
+        let ratings = self.engine.ratings().clone();
+        if self.demo {
+            // Nothing on disk changes: the invented rating is replaced.
+            let rows = self.engine.rows(&hits);
+            let mut skipped = 0;
+            for row in &rows {
+                if !row.is_dir && ratings.can_have_rating(&row.ext) {
+                    ratings.demo_set(&row.full_path(), row.mtime, row.size, stars);
+                } else {
+                    skipped += 1;
+                }
+            }
+            self.after_rating(stars, rows.len() - skipped, Vec::new(), skipped);
+            return;
+        }
+        let paths: Vec<String> = self
+            .engine
+            .rows(&hits)
+            .iter()
+            .filter(|r| r.exists && !r.is_dir)
+            .map(|r| r.full_path())
+            .collect();
+        let folders = hits.len() - paths.len();
+        if paths.is_empty() {
+            self.toast("Folders cannot have a rating.", true);
+            return;
+        }
+        let tx = self.tx.clone();
+        let ctx = self.pending_ctx.clone();
+        std::thread::spawn(move || {
+            let failed = ratings.write_stars(&paths, stars);
+            let ok = paths.len() - failed.len();
+            let _ = tx.send(Msg::RatingsWritten {
+                stars,
+                ok,
+                failed,
+                skipped: folders,
+            });
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// Reports how setting ratings went and refreshes rating searches.
+    pub(super) fn after_rating(
+        &mut self,
+        stars: u8,
+        ok: usize,
+        failed: Vec<(String, String)>,
+        skipped: usize,
+    ) {
+        let what = match stars {
+            0 => "Rating removed from".to_string(),
+            1 => "Rated 1 star:".to_string(),
+            n => format!("Rated {n} stars:"),
+        };
+        if ok > 0 {
+            let files = if ok == 1 { "file" } else { "files" };
+            self.toast(
+                format!("{what} {} {files}", util::fmt_count(ok as u64)),
+                false,
+            );
+        }
+        if let Some((path, why)) = failed.first() {
+            let name = path.rsplit('\\').next().unwrap_or(path);
+            let more = if failed.len() > 1 {
+                format!(" ({} more files failed)", failed.len() - 1)
+            } else {
+                String::new()
+            };
+            self.toast(format!("Could not rate \"{name}\": {why}.{more}"), true);
+        } else if skipped > 0 && ok == 0 {
+            self.toast("These items cannot have a rating.", true);
+        }
+        // Results filtered or sorted by rating may have changed.
+        self.submitted = None;
+        self.row_cache = RowCache::default();
+    }
+
     pub(super) fn start_rename(&mut self) {
         let hits = self.action_hits();
         let Some(row) = hits
@@ -549,10 +676,11 @@ impl App {
                 paths.insert(0, c.clone());
             }
         }
-        let result = shell::context_menu(self.hwnd, &paths);
+        let result = shell::context_menu(self.hwnd, &paths, true);
         self.release_pointer = true;
         match result {
             Ok(shell::MenuChoice::Rename) => self.start_rename(),
+            Ok(shell::MenuChoice::Rating(stars)) => self.set_rating(stars),
             Ok(shell::MenuChoice::Invoked(verb)) if verb == "delete" => {
                 for p in paths {
                     self.engine.note_removed(&p);
@@ -895,6 +1023,64 @@ impl App {
                 item(ui, 6, Icon::RENAME, "Rename…", "F2");
                 item(ui, 7, Icon::DELETE, "Move to Recycle Bin…", "Del");
                 item(ui, 8, Icon::INFO, "Properties", "Alt+Enter");
+                ui.separator();
+                ui.label(RichText::new("Rating").size(12.0).color(p.faint));
+                for stars in (0..=5u8).rev() {
+                    let (r, resp) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
+                    let resp = if has {
+                        resp
+                    } else {
+                        resp.on_hover_text("Select files first.")
+                    };
+                    if resp.hovered() && has {
+                        ui.painter().rect_filled(r, CornerRadius::same(5), p.hover);
+                    }
+                    let stars_rect =
+                        Rect::from_min_size(r.min + vec2(8.0, 0.0), vec2(96.0, r.height()));
+                    let dim = if has { 1.0 } else { 0.4 };
+                    widgets::paint_stars(
+                        ui,
+                        stars_rect,
+                        stars,
+                        star_color(&p).gamma_multiply(dim),
+                        p.faint.gamma_multiply(0.7 * dim),
+                    );
+                    let label = match stars {
+                        0 => "No rating".to_string(),
+                        1 => "1 star".to_string(),
+                        n => format!("{n} stars"),
+                    };
+                    ui.painter().text(
+                        r.left_center() + vec2(110.0, 0.0),
+                        Align2::LEFT_CENTER,
+                        label,
+                        regular(13.0),
+                        if has { p.text } else { p.faint },
+                    );
+                    if resp.clicked() && has {
+                        act = Some(20 + stars);
+                        ui.memory_mut(|m| m.close_popup());
+                    }
+                }
+                ui.separator();
+                let shown = self
+                    .settings
+                    .columns
+                    .iter()
+                    .any(|c| c.id == "rating" && c.visible);
+                let label = if shown {
+                    "Hide the Rating column"
+                } else {
+                    "Show the Rating column"
+                };
+                if ui
+                    .add(egui::Button::new(Icon::COLUMNS.with(label)).frame(false))
+                    .clicked()
+                {
+                    act = Some(30);
+                    ui.memory_mut(|m| m.close_popup());
+                }
             },
         );
         match act {
@@ -907,6 +1093,13 @@ impl App {
             Some(7) => self.start_delete(),
             Some(8) => self.show_properties(),
             Some(9) => self.open_with_selected(),
+            Some(n @ 20..=25) => self.set_rating(n - 20),
+            Some(30) => {
+                if let Some(c) = self.settings.columns.iter_mut().find(|c| c.id == "rating") {
+                    c.visible = !c.visible;
+                }
+                self.save_settings();
+            }
             _ => {}
         }
     }
@@ -1032,12 +1225,53 @@ impl App {
                             "content: reads plain-text files of up to 32 MB. Other files are skipped.",
                         );
                     }
+                    if let Some(note) = r.rating.as_ref().and_then(rating_note) {
+                        if !self.taking_screenshot() {
+                            ui.label(small(note, p.muted)).on_hover_text(
+                                "Ratings are read from the files once and remembered until a file changes.",
+                            );
+                        }
+                    }
                     let took = r.took.as_secs_f64() * 1000.0;
                     let took = if self.taking_screenshot() { 4.0 } else { took };
                     ui.label(small(fmt_took(took), p.faint));
-                    if self.reading_files() {
+                    let rating_progress = if self.reading_files() {
+                        self.engine.rating_progress()
+                    } else {
+                        None
+                    };
+                    if let Some((done, total)) = rating_progress {
                         ui.add(egui::Spinner::new().size(12.0).color(p.accent));
-                        ui.label(small("Looking inside files…".into(), p.muted));
+                        ui.label(small(
+                            format!(
+                                "Reading ratings {} of {}",
+                                util::fmt_count(done as u64),
+                                util::fmt_count(total as u64)
+                            ),
+                            p.muted,
+                        ));
+                        let frac = if total > 0 { done as f32 / total as f32 } else { 0.0 };
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .desired_width(110.0)
+                                .desired_height(6.0)
+                                .fill(p.accent),
+                        );
+                        if ui
+                            .add(egui::Button::new(small("Stop".into(), p.accent)).frame(false))
+                            .on_hover_text("Stop reading ratings and show the results with what is known; the rest count as unrated.")
+                            .clicked()
+                        {
+                            self.engine.stop_rating_reads();
+                        }
+                    } else if self.reading_files() {
+                        ui.add(egui::Spinner::new().size(12.0).color(p.accent));
+                        let what = if self.submitted_reads_content() {
+                            "Looking inside files…"
+                        } else {
+                            "Reading ratings…"
+                        };
+                        ui.label(small(what.into(), p.muted));
                     }
                 }
                 None => {
@@ -1118,10 +1352,11 @@ impl App {
                 new_sort = Some(if active {
                     (id.clone(), !self.settings.sort_ascending)
                 } else {
-                    // Sizes and dates are most useful largest / newest first.
+                    // Sizes, dates and ratings are most useful largest /
+                    // newest / most stars first.
                     (
                         id.clone(),
-                        !matches!(id.as_str(), "size" | "modified" | "created"),
+                        !matches!(id.as_str(), "size" | "modified" | "created" | "rating"),
                     )
                 });
             }
@@ -1195,7 +1430,19 @@ impl App {
                 let hint = if self.status.total_entries == 0 {
                     "Nothing is indexed yet. Choose what to index in Settings."
                 } else if self.reading_files() {
-                    "Still looking inside files…"
+                    if self.submitted_reads_content() {
+                        "Still looking inside files…"
+                    } else {
+                        "Still reading ratings…"
+                    }
+                } else if self.results.as_ref().is_some_and(|r| r.rating.is_some())
+                    && self
+                        .results
+                        .as_ref()
+                        .and_then(|r| r.query.as_ref())
+                        .is_some_and(|q| q.has_rating())
+                {
+                    "No file with that rating. Ratings are read from pictures, music, videos and documents whose type can store one."
                 } else if self.results.as_ref().is_some_and(|r| r.content.is_some()) {
                     if self.demo {
                         "Demo: the invented files have no contents to look inside."
@@ -1438,6 +1685,31 @@ impl App {
                         regular(13.5),
                         p.muted,
                     );
+                }
+                "rating" => {
+                    let path = row.full_path();
+                    let ratings = self.engine.ratings().clone();
+                    match ratings.lookup(&path, &row.ext, row.is_dir, row.mtime, row.size) {
+                        crate::rating::Lookup::Known(v) => {
+                            widgets::paint_stars(
+                                ui,
+                                cell,
+                                crate::rating::stars(v),
+                                star_color(p),
+                                p.faint.gamma_multiply(0.55),
+                            );
+                        }
+                        crate::rating::Lookup::Pending => {
+                            widgets::paint_stars(
+                                ui,
+                                cell,
+                                0,
+                                star_color(p),
+                                p.faint.gamma_multiply(0.22),
+                            );
+                        }
+                        crate::rating::Lookup::NotApplicable => {}
+                    }
                 }
                 _ => {
                     let t = self.type_name(&row.ext, row.is_dir);

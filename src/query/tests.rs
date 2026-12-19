@@ -819,3 +819,111 @@ fn bench_two_million_entries() {
         );
     }
 }
+
+#[test]
+fn rating_syntax() {
+    let o = SearchOptions::default();
+    let ranges = |text: &str| {
+        let q = parse(text, None, &o, NOW).unwrap_or_else(|e| panic!("{text:?}: {e}"));
+        assert!(q.has_rating(), "{text:?}");
+        q.rating_ranges().to_vec()
+    };
+    assert_eq!(ranges("rating:5"), [(5, 5)]);
+    assert_eq!(ranges("RATING:3"), [(3, 3)]);
+    assert_eq!(ranges("rating:>=4"), [(4, 5)]);
+    assert_eq!(ranges("rating:>3"), [(4, 5)]);
+    assert_eq!(ranges("rating:<3"), [(1, 2)]);
+    assert_eq!(ranges("rating:<=2"), [(1, 2)]);
+    assert_eq!(ranges("rating:3..5"), [(3, 5)]);
+    assert_eq!(ranges("rating:5..3"), [(3, 5)]);
+    assert_eq!(ranges("rating:0..2"), [(0, 2)]);
+    assert_eq!(ranges("rating:none"), [(0, 0)]);
+    assert_eq!(ranges("rating:0"), [(0, 0)]);
+    assert_eq!(ranges("rating:4stars"), [(4, 4)]);
+    assert_eq!(ranges("rated:"), [(1, 5)]);
+    assert_eq!(ranges("rating:any"), [(1, 5)]);
+    // Combined with other terms and filters, and with a filter query.
+    assert_eq!(ranges("holiday ext:jpg rating:>=4"), [(4, 5)]);
+    assert_eq!(ranges("rated: rating:<=3"), [(1, 5), (1, 3)]);
+    let q = parse("holiday", Some("rating:5"), &o, NOW).unwrap();
+    assert_eq!(q.rating_ranges(), [(5, 5)]);
+    // Without rating: no rating pass.
+    assert!(!parse("rating", None, &o, NOW).unwrap().has_rating());
+    assert!(!parse("\"rating:5\"", None, &o, NOW).unwrap().has_rating());
+    // Mistakes.
+    for bad in [
+        "rating:",
+        "rating:6",
+        "rating:-1",
+        "rating:x",
+        "rating:>5",
+        "rating:<1",
+        "rating:1..9",
+    ] {
+        assert!(
+            err(bad).contains("rating") || err(bad).contains("star"),
+            "{bad}"
+        );
+    }
+    assert!(err("rating:5 | report").contains("rating:"));
+    assert!(err("!rating:5").contains("rating:"));
+    assert!(err("<rated: | x>").contains("rating:"));
+}
+
+#[test]
+fn rating_terms_keep_files_only_and_narrow_by_the_rest() {
+    // The index pass keeps the files that pass every other test; the ratings
+    // themselves are checked afterwards (see `crate::rating`).
+    let files = names("report rating:5");
+    assert_eq!(
+        files,
+        [
+            "Annual Report 2026.pdf",
+            "annual report 2025.PDF",
+            "draft report.txt",
+            "report.txt",
+            "report.txt"
+        ]
+    );
+    assert!(names("rated: type:folder").is_empty());
+}
+
+#[test]
+fn sort_by_rating_puts_unrated_last_and_breaks_ties_by_name() {
+    let idx = sample();
+    let q = parse("report", None, &SearchOptions::default(), NOW).unwrap();
+    let cancel = AtomicBool::new(false);
+    let hits = search(&idx, &q, &cancel);
+    // Give every hit some stars, by name.
+    let stars_of = |name: &str| match name {
+        "Annual Report 2026.pdf" => 4u8,
+        "annual report 2025.PDF" => 4,
+        "draft report.txt" => 0,
+        _ => 2,
+    };
+    let order = |asc: bool| {
+        let mut h = hits.clone();
+        h.sort();
+        let stars: Vec<u8> = h.iter().map(|x| stars_of(idx.name(*x))).collect();
+        sort_by_rating(&idx, &mut h, &stars, asc, &cancel);
+        h.iter()
+            .map(|x| idx.name(*x).to_string())
+            .collect::<Vec<_>>()
+    };
+    let desc = order(false);
+    let asc = order(true);
+    let n = desc.len();
+    assert!(n >= 3);
+    // Unrated always last, whatever the direction.
+    assert_eq!(desc[n - 1], "draft report.txt");
+    assert_eq!(asc[n - 1], "draft report.txt");
+    // Four stars first when descending, ties by name (natural, case-insensitive).
+    assert_eq!(desc[0], "annual report 2025.PDF");
+    assert_eq!(desc[1], "Annual Report 2026.pdf");
+    // Fewer stars first when ascending; the four-star ones still in name order.
+    let pos = |v: &Vec<String>, s: &str| v.iter().position(|x| x == s).unwrap();
+    assert!(pos(&asc, "annual report 2025.PDF") < pos(&asc, "Annual Report 2026.pdf"));
+    assert!(pos(&asc, "Annual Report 2026.pdf") == n - 2);
+    assert_eq!(SortKey::from_id("rating"), SortKey::Rating);
+    assert_eq!(SortKey::Rating.id(), "rating");
+}

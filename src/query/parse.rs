@@ -37,6 +37,9 @@ pub(crate) enum Pred {
     /// A file small enough to be read for a `content:` term; the text itself
     /// is looked for afterwards (see `content.rs`).
     Content,
+    /// A file whose rating is checked afterwards (`rating:`; see
+    /// `crate::rating`). The ranges are in `Parsed::ratings`.
+    Rating,
 }
 
 /// Text to look for inside files (`content:invoice`).
@@ -52,6 +55,10 @@ pub(crate) const CONTENT_MAX_BYTES: u64 = 32 << 20;
 
 const CONTENT_NESTED: &str =
     "content: cannot be used with | or !. Narrow the search with other words instead.";
+const RATING_NESTED: &str =
+    "rating: cannot be used with | or !. Use rating:none for files without a rating, or a range such as rating:1..3.";
+const RATING_HELP: &str =
+    "rating: expects a number of stars from 0 to 5, for example rating:5, rating:>=4, rating:3..5 or rating:none.";
 
 #[derive(Clone, Debug)]
 pub(crate) enum Node {
@@ -78,7 +85,7 @@ impl Node {
                 Pred::Len(..) | Pred::Empty => 2,
                 Pred::Dupe => 4,
                 Pred::Depth(..) => 6,
-                Pred::Content => 30,
+                Pred::Content | Pred::Rating => 30,
                 Pred::Text(t) => match (&t.pattern, t.path) {
                     (_, true) => 20,
                     (Pattern::Regex(_), false) => 8,
@@ -120,6 +127,9 @@ pub(crate) struct Parsed {
     pub highlight: Vec<TextMatch>,
     /// Texts that must all be inside a file (`content:`).
     pub contents: Vec<ContentTerm>,
+    /// Star ranges (inclusive, 0 = unrated) a file's rating must all be in
+    /// (`rating:`, `rated:`).
+    pub ratings: Vec<(u8, u8)>,
 }
 
 pub(crate) const AUDIO: &str = "aac;ac3;aif;aifc;aiff;amr;ape;au;cda;dts;fla;flac;m1a;m2a;m3u;m3u8;m4a;m4b;m4p;mid;midi;mka;mp2;mp3;mpa;mpc;oga;ogg;opus;ra;snd;wav;weba;wma;wv";
@@ -237,6 +247,7 @@ pub(crate) fn parse(
             uses_empty: false,
             highlight: Vec::new(),
             contents: Vec::new(),
+            ratings: Vec::new(),
         },
     };
     let mut parts = Vec::new();
@@ -264,23 +275,68 @@ pub(crate) fn parse(
         parts.push(node);
     }
     let mut root = flatten(Node::And(parts));
-    if !ctx.out.contents.is_empty() && !content_at_top(&root, true) {
+    if !ctx.out.contents.is_empty() && !at_top(&root, true, &|p| matches!(p, Pred::Content)) {
         return Err(CONTENT_NESTED.into());
+    }
+    if !ctx.out.ratings.is_empty() && !at_top(&root, true, &|p| matches!(p, Pred::Rating)) {
+        return Err(RATING_NESTED.into());
     }
     root.order();
     ctx.out.root = root;
     Ok(ctx.out)
 }
 
-/// True when every `content:` leaf is reached through AND nodes only.
-fn content_at_top(node: &Node, top: bool) -> bool {
+/// True when every leaf that `is` picks is reached through AND nodes only
+/// (`content:` and `rating:` are checked after the index pass, so they can
+/// only narrow the results).
+fn at_top(node: &Node, top: bool, is: &dyn Fn(&Pred) -> bool) -> bool {
     match node {
-        Node::And(v) => v.iter().all(|n| content_at_top(n, top)),
-        Node::Or(v) => v.iter().all(|n| content_at_top(n, false)),
-        Node::Not(n) => content_at_top(n, false),
-        Node::Leaf(Pred::Content) => top,
+        Node::And(v) => v.iter().all(|n| at_top(n, top, is)),
+        Node::Or(v) => v.iter().all(|n| at_top(n, false, is)),
+        Node::Not(n) => at_top(n, false, is),
+        Node::Leaf(p) if is(p) => top,
         Node::Leaf(_) => true,
     }
+}
+
+/// Parses the argument of `rating:` into an inclusive range of stars.
+pub fn parse_rating(arg: &str) -> Result<(u8, u8), String> {
+    let a = arg.trim().to_ascii_lowercase();
+    match a.as_str() {
+        "" => return Err(RATING_HELP.into()),
+        "none" | "unrated" | "no" => return Ok((0, 0)),
+        "any" | "rated" | "yes" => return Ok((1, 5)),
+        _ => {}
+    }
+    let num = |s: &str| -> Result<u8, String> {
+        let s = s.trim().trim_end_matches("stars").trim_end_matches("star");
+        match s.trim().parse::<u8>() {
+            Ok(n) if n <= 5 => Ok(n),
+            _ => Err(RATING_HELP.into()),
+        }
+    };
+    if let Some((lo, hi)) = a.split_once("..") {
+        let (lo, hi) = (num(lo)?, num(hi)?);
+        return Ok((lo.min(hi), lo.max(hi)));
+    }
+    let (op, v) = split_cmp(&a);
+    let v = num(v)?;
+    // Comparisons are about rated files: rating:<3 is one or two stars.
+    let range = match op {
+        ">" if v < 5 => (v + 1, 5),
+        ">" => return Err("No rating is above five stars.".into()),
+        ">=" => (v.max(1), 5),
+        "<" if v > 1 => (1, v - 1),
+        "<" => {
+            return Err(
+                "rating:<1 matches nothing; use rating:none for files without a rating.".into(),
+            )
+        }
+        "<=" if v == 0 => (0, 0),
+        "<=" => (1, v),
+        _ => (v, v),
+    };
+    Ok(range)
 }
 
 fn flatten(node: Node) -> Node {
@@ -643,6 +699,15 @@ fn parse_function(ctx: &mut Ctx, token: &str) -> Result<Option<Node>, String> {
             let (min, max) = parse_number_range(arg)
                 .ok_or("len: expects a number of characters, for example len:>100 or len:5..10.")?;
             leaf(Pred::Len(min, max))
+        }
+        "rating" | "stars" => {
+            let range = parse_rating(arg)?;
+            ctx.out.ratings.push(range);
+            leaf(Pred::Rating)
+        }
+        "rated" if arg.is_empty() => {
+            ctx.out.ratings.push((1, 5));
+            leaf(Pred::Rating)
         }
         "dupe" if arg.is_empty() => {
             ctx.out.uses_dupe = true;

@@ -435,3 +435,55 @@ pub fn divider(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
     ui.painter().rect_filled(rect, 0, p.border);
 }
+
+/// The ten corners of a five-pointed star (point up) around `center`.
+fn star_points(center: egui::Pos2, outer: f32) -> [egui::Pos2; 10] {
+    let inner = outer * 0.45;
+    let mut pts = [center; 10];
+    for (i, p) in pts.iter_mut().enumerate() {
+        let r = if i % 2 == 0 { outer } else { inner };
+        let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+        *p = center + egui::vec2(a.cos(), a.sin()) * r;
+    }
+    pts
+}
+
+/// Paints one star as vector shapes: filled (the star is concave, so as a
+/// convex pentagon plus five convex points) or as an outline.
+pub fn paint_star(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    outer: f32,
+    fill: Option<Color32>,
+    outline: Stroke,
+) {
+    let pts = star_points(center, outer);
+    if let Some(color) = fill {
+        let inner: Vec<egui::Pos2> = pts.iter().skip(1).step_by(2).copied().collect();
+        painter.add(egui::Shape::convex_polygon(inner, color, Stroke::NONE));
+        for i in (0..10).step_by(2) {
+            let tip = vec![pts[(i + 9) % 10], pts[i], pts[(i + 1) % 10]];
+            painter.add(egui::Shape::convex_polygon(tip, color, Stroke::NONE));
+        }
+    }
+    if outline.width > 0.0 {
+        painter.add(egui::Shape::closed_line(pts.to_vec(), outline));
+    }
+}
+
+/// Five stars from the left of `rect`, `stars` of them filled. Returns the
+/// width used.
+pub fn paint_stars(ui: &Ui, rect: Rect, stars: u8, on: Color32, off: Color32) -> f32 {
+    let size = (rect.height() * 0.5).clamp(6.0, 8.0);
+    let step = size * 2.25;
+    let painter = ui.painter_at(rect);
+    for i in 0..5u8 {
+        let c = egui::pos2(rect.left() + size + i as f32 * step, rect.center().y);
+        if i < stars {
+            paint_star(&painter, c, size, Some(on), Stroke::NONE);
+        } else {
+            paint_star(&painter, c, size, None, Stroke::new(1.0_f32, off));
+        }
+    }
+    step * 5.0
+}

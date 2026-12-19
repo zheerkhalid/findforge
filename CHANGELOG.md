@@ -3,6 +3,22 @@
 All notable changes to FindForge are listed here, newest first.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-19
+
+### Added
+
+- **File ratings**, the star ratings File Explorer shows and writes (the Windows Rating property, stored in JPEG, TIFF, HEIC and camera RAW pictures, MP3, WMA, MP4 and M4A files, Office documents and more).
+- **A Rating column** with stars. It is off by default: right-click a column header, or use the ⋯ menu, to show it. Ratings are read in the background for the rows on screen and remembered until a file changes; the change journal and the folder watcher tell FindForge when that happens.
+- **Sort by rating**: five stars first, unrated files last, ties by name. The ratings of the whole result set are read in the background, with progress and a Stop button in the status bar. Only file types that can store a rating are read, so folders and other files cost nothing.
+- **Search by rating**: `rating:5`, `rating:>=4`, `rating:3..5`, `rated:` for any rating, and `rating:none` or `rating:0` for none. The other words of the search narrow the results first, then only those files are read. Works on the command line too.
+- **Set a rating**: right-click › Rating › 0 to 5 stars, on one file or many (also in the ⋯ menu). FindForge tells you when a file cannot store a rating, is read-only or is open in another program.
+- **Keep ratings in the index** (Settings › Ratings): ratings in the folders you choose are read ahead of time at low priority, can be paused, and are kept between runs, so rating searches there are instant.
+- The demo (`--demo`) shows invented ratings.
+
+### Changed
+
+- Dependencies updated.
+
 ## [1.1.0] - 2026-11-24
 
 ### Added
@@ -48,6 +64,7 @@ First release.
 - Two ways to index: a parallel walk of the folders with live updates (no administrator rights needed), and a faster read of the NTFS file table and change journal when run as administrator.
 - Dark and light themes; an installer and a portable version.
 
+[1.2.0]: https://github.com/zheerkhalid/findforge/releases/tag/v1.2.0
 [1.1.0]: https://github.com/zheerkhalid/findforge/releases/tag/v1.1.0
 [1.0.1]: https://github.com/zheerkhalid/findforge/releases/tag/v1.0.1
 [1.0.0]: https://github.com/zheerkhalid/findforge/releases/tag/v1.0.0

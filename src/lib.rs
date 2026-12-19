@@ -10,6 +10,7 @@ pub mod export;
 pub mod index;
 pub mod ntfs;
 pub mod query;
+pub mod rating;
 pub mod selftest;
 pub mod settings;
 pub mod shell;

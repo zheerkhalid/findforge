@@ -86,7 +86,7 @@ pub fn run() -> Result<Vec<String>, String> {
     let base = std::env::temp_dir().join(format!("findforge-selftest-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let mut log = Vec::new();
-    let result = run_in(&base, &mut log);
+    let result = run_in(&base, &mut log).and_then(|()| ratings_in(&base, &mut log));
     let _ = std::fs::remove_dir_all(&base);
     match result {
         Ok(()) => {
@@ -95,6 +95,64 @@ pub fn run() -> Result<Vec<String>, String> {
         }
         Err(e) => Err(format!("{}\nFAILED: {e}", log.join("\n"))),
     }
+}
+
+/// Ratings: written to throwaway pictures through the Windows property
+/// system, read back, searched and sorted.
+fn ratings_in(base: &Path, log: &mut Vec<String>) -> Result<(), String> {
+    use crate::rating::Ratings;
+    let dir = base.join("ratings");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let names = ["one.jpg", "two.jpg", "three.jpg"];
+    for (i, n) in names.iter().enumerate() {
+        image::RgbImage::from_pixel(16, 16, image::Rgb([40 * i as u8, 90, 160]))
+            .save_with_format(dir.join(n), image::ImageFormat::Jpeg)
+            .map_err(|e| e.to_string())?;
+    }
+    let ratings = Ratings::files(None);
+    if !ratings.can_have_rating("jpg") {
+        log.push("--  ratings: no rating handler for .jpg on this PC, skipped".into());
+        return Ok(());
+    }
+    let path = |n: &str| dir.join(n).to_string_lossy().into_owned();
+    for (n, stars) in [("one.jpg", 5u8), ("two.jpg", 2)] {
+        let failed = ratings.write_stars(&[path(n)], stars);
+        if let Some((_, why)) = failed.first() {
+            return Err(format!("could not write a rating: {why}"));
+        }
+    }
+    log.push("ok  wrote ratings to 2 pictures".into());
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let store = crate::walk::walk_volume(
+        &dir.to_string_lossy(),
+        false,
+        &Excludes::default(),
+        &|_| {},
+        &cancel,
+    )?;
+    let index = crate::index::Index {
+        volumes: vec![store],
+        epoch: 1,
+    };
+    let fresh = Ratings::files(None);
+    let find = |text: &str| {
+        engine::search_now_with(&index, &request(text), &fresh)
+            .hits
+            .len()
+    };
+    check(log, "rating:5", find("rating:5"), 1)?;
+    check(log, "rated:", find("rated:"), 2)?;
+    check(log, "rating:none", find("rating:none"), 1)?;
+    let mut req = request("ext:jpg");
+    req.sort = SortKey::Rating;
+    req.ascending = false;
+    let r = engine::search_now_with(&index, &req, &fresh);
+    let order: Vec<String> = r.hits.iter().map(|h| index.name(*h).to_string()).collect();
+    if order != ["one.jpg", "two.jpg", "three.jpg"] {
+        return Err(format!("sorting by rating is wrong: {order:?}"));
+    }
+    log.push("ok  sorted by rating, unrated last".into());
+    Ok(())
 }
 
 fn check(log: &mut Vec<String>, what: &str, got: usize, want: usize) -> Result<(), String> {

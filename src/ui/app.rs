@@ -57,6 +57,14 @@ pub enum Msg {
     Preview(super::preview::Loaded),
     /// A rename / delete finished: the full path that is gone.
     Removed(String),
+    /// Ratings were written: how many worked, which failed and why, and how
+    /// many items (folders) were left out.
+    RatingsWritten {
+        stars: u8,
+        ok: usize,
+        failed: Vec<(String, String)>,
+        skipped: usize,
+    },
 }
 
 pub struct Toast {
@@ -162,6 +170,7 @@ pub struct App {
     pub(super) bookmark_dialog: Option<BookmarkDialog>,
     pub(super) toasts: Vec<Toast>,
     pub(super) new_folder_text: String,
+    pub(super) new_rating_folder: String,
     pub(super) new_exclude_folder: String,
     pub(super) new_exclude_name: String,
     pub(super) autostart: bool,
@@ -319,6 +328,7 @@ impl App {
             bookmark_dialog: None,
             toasts: Vec::new(),
             new_folder_text: String::new(),
+            new_rating_folder: String::new(),
             new_exclude_folder: String::new(),
             new_exclude_name: String::new(),
             autostart: live && desktop::autostart_enabled(),
@@ -341,8 +351,20 @@ impl App {
             submitted_busy: false,
             window_seen: (None, false),
         };
+        app.apply_rating_settings();
         app.apply_view(options.view.as_deref().unwrap_or("search"));
         app
+    }
+
+    /// Hands the "keep ratings in the index" folders to the engine.
+    pub(super) fn apply_rating_settings(&mut self) {
+        if self.demo {
+            return;
+        }
+        self.engine.ratings().set_keep_folders(
+            &self.settings.rating_folders,
+            self.settings.rating_keep_paused,
+        );
     }
 
     /// Opens the view named on the command line (used for screenshots).
@@ -378,6 +400,31 @@ impl App {
                 self.pending_demo_select = Some(DemoSelect::Rows(vec![1]));
             }
             "select" => self.pending_demo_select = Some(DemoSelect::Rows(vec![1, 2, 3, 5])),
+            "rating" => {
+                // The Rating column, sorted by rating, most stars first.
+                self.search = "\"Northern Echo\\Album 1\\\"".into();
+                if let Some(c) = self.settings.columns.iter_mut().find(|c| c.id == "rating") {
+                    c.visible = true;
+                }
+                if let Some(c) = self
+                    .settings
+                    .columns
+                    .iter_mut()
+                    .find(|c| c.id == "modified")
+                {
+                    c.visible = false;
+                }
+                self.settings.sort_key = "rating".into();
+                self.settings.sort_ascending = false;
+                self.pending_demo_select = Some(DemoSelect::Rows(vec![2]));
+            }
+            "rating-search" => {
+                self.search = "rating:>=4 ext:jpg".into();
+                if let Some(c) = self.settings.columns.iter_mut().find(|c| c.id == "rating") {
+                    c.visible = true;
+                }
+                self.pending_demo_select = Some(DemoSelect::Rows(vec![1]));
+            }
             _ => self.pending_demo_select = Some(DemoSelect::Rows(vec![2])),
         }
     }
@@ -523,10 +570,16 @@ impl App {
         }
     }
 
-    /// True while a search that reads file contents is still running.
+    /// True while a search that reads files (contents or ratings) is still
+    /// running.
     pub(super) fn reading_files(&self) -> bool {
         self.submitted.as_ref().is_some_and(looks_inside_files)
             && self.results.as_ref().map(|r| r.id) != Some(self.next_id)
+    }
+
+    /// The search sent last looks inside files (`content:`).
+    pub(super) fn submitted_reads_content(&self) -> bool {
+        self.submitted.as_ref().is_some_and(reads_content)
     }
 
     /// Remembers the window size, to open the same way next time.
@@ -610,6 +663,12 @@ impl App {
                 Msg::Icon(key, image) => self.icons.loaded(ctx, key, image),
                 Msg::Preview(loaded) => self.preview.loaded(ctx, loaded),
                 Msg::Removed(path) => self.engine.note_removed(&path),
+                Msg::RatingsWritten {
+                    stars,
+                    ok,
+                    failed,
+                    skipped,
+                } => self.after_rating(stars, ok, failed, skipped),
             }
         }
         while let Ok(ev) = self.desk_rx.try_recv() {
@@ -1342,10 +1401,23 @@ impl App {
     }
 }
 
-/// Whether a search reads file contents (`content:`), which is slow.
-fn looks_inside_files(s: &Submitted) -> bool {
+/// Whether a search reads file contents (`content:`).
+fn reads_content(s: &Submitted) -> bool {
     let has = |t: &str| t.to_ascii_lowercase().contains("content:");
     has(&s.text) || s.filter.as_deref().is_some_and(has)
+}
+
+/// Whether a search reads files (contents, or ratings to filter or sort
+/// by), which can be slow.
+fn looks_inside_files(s: &Submitted) -> bool {
+    let rating = |t: &str| {
+        let t = t.to_ascii_lowercase();
+        t.contains("rating:") || t.contains("rated:") || t.contains("stars:")
+    };
+    reads_content(s)
+        || s.sort == SortKey::Rating
+        || rating(&s.text)
+        || s.filter.as_deref().is_some_and(rating)
 }
 
 /// One line about the state of the index: `(text, colour, busy)`.
@@ -1498,7 +1570,7 @@ impl eframe::App for App {
         self.dialogs(ctx);
         self.about_dialog(ctx);
         self.toasts_ui(ctx);
-        if self.status.busy {
+        if self.status.busy || self.engine.rating_progress().is_some() {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
     }

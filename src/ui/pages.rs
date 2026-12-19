@@ -748,6 +748,7 @@ impl App {
         );
         let mut changed = false;
         let mut reindex = false;
+        let mut ratings_changed = false;
         let mut desktop_changed = false;
         let ctx = ui.ctx().clone();
         egui::ScrollArea::vertical()
@@ -941,6 +942,62 @@ impl App {
                 });
                 ui.add_space(4.0);
 
+                // ---- Ratings ----
+                widgets::card(ui, |ui| {
+                    widgets::section(ui, "Ratings");
+                    ui.label(
+                        RichText::new("Keep ratings in the index for these folders. Their ratings are read ahead of time, slowly and at low priority, so rating: searches and sorting by rating there are instant.")
+                            .size(12.0)
+                            .color(p.faint),
+                    );
+                    let demo = self.demo;
+                    let mut browse = || -> Option<String> {
+                        if demo {
+                            return None;
+                        }
+                        rfd::FileDialog::new()
+                            .set_title("Choose a folder whose ratings to keep")
+                            .pick_folder()
+                            .map(|f| f.to_string_lossy().into_owned())
+                    };
+                    if string_list(
+                        ui,
+                        &mut self.settings.rating_folders,
+                        &mut self.new_rating_folder,
+                        "C:\\Users\\Pictures",
+                        Some(&mut browse),
+                    ) {
+                        ratings_changed = true;
+                    }
+                    let st = self.engine.ratings().keep_status();
+                    let what = if self.settings.rating_folders.is_empty() {
+                        "Nothing is read ahead of time.".to_string()
+                    } else if st.files == 0 && !st.running {
+                        "Waiting for the index…".to_string()
+                    } else {
+                        let state = if self.settings.rating_keep_paused {
+                            "paused"
+                        } else if st.running {
+                            "reading"
+                        } else {
+                            "up to date"
+                        };
+                        format!(
+                            "{} of {} files read, {} rated ({state}).",
+                            crate::util::fmt_count(st.known as u64),
+                            crate::util::fmt_count(st.files as u64),
+                            crate::util::fmt_count(st.rated as u64),
+                        )
+                    };
+                    setting(ui, "Pause reading ratings", &what, |ui| {
+                        ratings_changed |= switch(ui, &mut self.settings.rating_keep_paused)
+                    });
+                    if st.running {
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+                    }
+                });
+                ui.add_space(4.0);
+
                 // ---- Results and history ----
                 widgets::card(ui, |ui| {
                     widgets::section(ui, "Results and history");
@@ -1054,6 +1111,10 @@ impl App {
             });
         if desktop_changed {
             self.apply_desktop_settings();
+            changed = true;
+        }
+        if ratings_changed {
+            self.apply_rating_settings();
             changed = true;
         }
         if reindex {

@@ -55,6 +55,7 @@ FindForge indexes the names of every file and folder on your drives, keeps the i
 - Ready-made filters: Audio, Video, Pictures, Documents, Compressed, Executables, Folders, and your own
 - Optional preview pane
 - Look inside plain-text files when you ask for it: `content:invoice`
+- File ratings: a Rating column with stars, sort by rating, `rating:>=4`, and set ratings yourself
 - Kurdish, Arabic, Persian and Hebrew shown properly, in the results and while you type: letters joined, right to left
 
 </td>
@@ -111,8 +112,22 @@ FindForge indexes the names of every file and folder on your drives, keeps the i
 | `dupe:` | Names that appear more than once |
 | `content:invoice ext:txt;csv` | Text files that contain "invoice" (reads the files, so narrow the search first) |
 | `empty:` | Empty files and folders |
+| `rating:5`, `rating:>=4`, `rating:3..5` | Files rated with that many stars |
+| `rated:`, `rating:none` | Files with any rating, or with none |
 
 Buttons next to the search box switch on match case, whole word, match path and regular expressions. The **?** button shows the full list.
+
+## ⭐ Ratings
+
+FindForge reads the same star ratings File Explorer shows and writes: the Windows **Rating** property, stored inside pictures (JPEG, TIFF, HEIC, camera RAW), music and video (MP3, WMA, MP4, M4A, MOV) and Office documents.
+
+<p align="center"><img src="docs/screenshots/rating.png" alt="The Rating column, sorted by rating" width="820" /></p>
+
+- **Rating column.** Off by default: right-click a column header (or use the **⋯** menu) to show it. Ratings are read for the rows on screen, in the background, and remembered until a file changes.
+- **Sort by rating.** Click the column header: five stars first, unrated files last, ties by name. FindForge reads the ratings of every result it has not read yet, with progress in the status bar and a **Stop** button. Only types that can store a rating are read, never folders or other files.
+- **Search by rating.** `rating:5`, `rating:>=4`, `rating:3..5`, `rated:` (any rating) and `rating:none` (or `rating:0`). The rest of the search narrows the results first, so `holiday ext:jpg rating:>=4` only reads the holiday photos. `rating:<3` means one or two stars; `rating:` cannot be combined with `|` or `!`.
+- **Set a rating.** Right-click › **Rating** › 0 to 5 stars, on one file or many (also in the **⋯** menu). FindForge says so when a file cannot store a rating, is read-only or is open in another program.
+- **Keep ratings in the index.** In Settings › Ratings, choose folders whose ratings are read ahead of time, slowly and at low priority (pausable), so rating searches there are instant. Empty by default.
 
 ## 🖼️ Screenshots
 
