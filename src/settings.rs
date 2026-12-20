@@ -11,6 +11,104 @@ pub enum ThemeChoice {
     System,
 }
 
+/// How the results are shown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ViewMode {
+    /// The table with columns (the default).
+    #[default]
+    Details,
+    /// Small icons with names, filling column after column.
+    List,
+    /// A thumbnail with name, type, size, date and rating beside it.
+    Tiles,
+    /// One wide row per item with a thumbnail and all its facts.
+    Content,
+    SmallIcons,
+    MediumIcons,
+    LargeIcons,
+    ExtraLargeIcons,
+}
+
+impl ViewMode {
+    /// In the order of the menus; `Ctrl+Shift+1…8` follow Explorer's order
+    /// (see [`ViewMode::from_shortcut`]).
+    pub const ALL: [ViewMode; 8] = [
+        ViewMode::ExtraLargeIcons,
+        ViewMode::LargeIcons,
+        ViewMode::MediumIcons,
+        ViewMode::SmallIcons,
+        ViewMode::List,
+        ViewMode::Details,
+        ViewMode::Tiles,
+        ViewMode::Content,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ViewMode::Details => "Details",
+            ViewMode::List => "List",
+            ViewMode::Tiles => "Tiles",
+            ViewMode::Content => "Content",
+            ViewMode::SmallIcons => "Small icons",
+            ViewMode::MediumIcons => "Medium icons",
+            ViewMode::LargeIcons => "Large icons",
+            ViewMode::ExtraLargeIcons => "Extra large icons",
+        }
+    }
+
+    /// `Ctrl+Shift+n` (1 to 8), as in File Explorer.
+    pub fn from_shortcut(n: u8) -> Option<ViewMode> {
+        ViewMode::ALL.get((n as usize).checked_sub(1)?).copied()
+    }
+
+    pub fn shortcut(self) -> u8 {
+        ViewMode::ALL.iter().position(|m| *m == self).unwrap_or(5) as u8 + 1
+    }
+
+    /// Icon grids whose size Ctrl+wheel changes continuously.
+    pub fn is_icon_grid(self) -> bool {
+        matches!(
+            self,
+            ViewMode::MediumIcons | ViewMode::LargeIcons | ViewMode::ExtraLargeIcons
+        )
+    }
+
+    /// The icon size a mode starts with, in points.
+    pub fn default_icon_size(self) -> f32 {
+        match self {
+            ViewMode::ExtraLargeIcons => 256.0,
+            ViewMode::LargeIcons => 96.0,
+            ViewMode::MediumIcons => 48.0,
+            ViewMode::Tiles => 48.0,
+            ViewMode::Content => 48.0,
+            _ => 16.0,
+        }
+    }
+
+    /// The icon-grid mode a continuous size belongs to.
+    pub fn for_icon_size(size: f32) -> ViewMode {
+        if size >= 176.0 {
+            ViewMode::ExtraLargeIcons
+        } else if size >= 72.0 {
+            ViewMode::LargeIcons
+        } else {
+            ViewMode::MediumIcons
+        }
+    }
+}
+
+/// Smallest and largest icon size of the icon grids (Ctrl+wheel).
+pub const ICON_SIZE_MIN: f32 = 32.0;
+pub const ICON_SIZE_MAX: f32 = 256.0;
+
+/// One further sort level ("then by size").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SortLevelSetting {
+    /// Column id, as `sort_key`.
+    pub key: String,
+    pub ascending: bool,
+}
+
 /// A saved search.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bookmark {
@@ -67,7 +165,20 @@ pub struct Settings {
     /// Column id the results are sorted by.
     pub sort_key: String,
     pub sort_ascending: bool,
+    /// Further sort levels after `sort_key`, in order.
+    pub sort_then: Vec<SortLevelSetting>,
     pub preview: bool,
+    #[serde(deserialize_with = "lenient")]
+    pub view_mode: ViewMode,
+    /// Icon size of the icon grids, in points (Ctrl+wheel changes it).
+    pub icon_size: f32,
+    /// Thumbnails from Windows (as in File Explorer) in the icon views and
+    /// the preview pane.
+    pub show_thumbnails: bool,
+    /// The size limit of the filter bar, when "Remember this filter" is on
+    /// (applied at every start and shown as a chip).
+    #[serde(deserialize_with = "lenient")]
+    pub size_limit: Option<crate::size_limit::SizeLimit>,
     pub confirm_delete: bool,
 
     // ---- Ratings ----------------------------------------------------------------------
@@ -144,7 +255,12 @@ impl Default for Settings {
             columns: default_columns(),
             sort_key: "name".into(),
             sort_ascending: true,
+            sort_then: Vec::new(),
             preview: false,
+            view_mode: ViewMode::Details,
+            icon_size: 96.0,
+            show_thumbnails: true,
+            size_limit: None,
             confirm_delete: true,
             rating_folders: Vec::new(),
             rating_keep_paused: false,
@@ -164,6 +280,21 @@ impl Default for Settings {
 }
 
 pub const HISTORY_LIMIT: usize = 50;
+
+/// Reads a value, or its default when it is not understood (a newer or
+/// hand-edited file), without losing the other settings.
+fn lenient<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).unwrap_or_default())
+}
+
+fn defaults_has(id: &str) -> bool {
+    default_columns().iter().any(|c| c.id == id)
+}
 
 impl Settings {
     pub fn load(dir: &Path) -> Settings {
@@ -206,6 +337,25 @@ impl Settings {
             }
         }
         self.rescan_minutes = self.rescan_minutes.clamp(1, 24 * 60);
+        self.icon_size = if self.icon_size.is_finite() {
+            self.icon_size.clamp(ICON_SIZE_MIN, ICON_SIZE_MAX)
+        } else {
+            96.0
+        };
+        // Sort levels: known columns, none twice (nor the main one), at most
+        // four after the main level.
+        let known = |k: &str| defaults_has(k);
+        let mut seen = vec![self.sort_key.clone()];
+        self.sort_then.retain(|l| {
+            let fresh = known(&l.key) && !seen.contains(&l.key);
+            seen.push(l.key.clone());
+            fresh
+        });
+        self.sort_then
+            .truncate(crate::query::MAX_SORT_LEVELS.saturating_sub(1));
+        if self.size_limit.is_some_and(|l| !l.is_active()) {
+            self.size_limit = None;
+        }
         // A size that makes no sense (hand-edited file, odd display) is forgotten.
         self.window_size = self
             .window_size
@@ -234,6 +384,27 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn view_modes() {
+        assert_eq!(ViewMode::from_shortcut(1), Some(ViewMode::ExtraLargeIcons));
+        assert_eq!(ViewMode::from_shortcut(6), Some(ViewMode::Details));
+        assert_eq!(ViewMode::from_shortcut(8), Some(ViewMode::Content));
+        assert_eq!(ViewMode::from_shortcut(0), None);
+        assert_eq!(ViewMode::from_shortcut(9), None);
+        for m in ViewMode::ALL {
+            assert_eq!(ViewMode::from_shortcut(m.shortcut()), Some(m));
+        }
+        assert_eq!(ViewMode::for_icon_size(40.0), ViewMode::MediumIcons);
+        assert_eq!(ViewMode::for_icon_size(96.0), ViewMode::LargeIcons);
+        assert_eq!(ViewMode::for_icon_size(256.0), ViewMode::ExtraLargeIcons);
+        assert!(ViewMode::LargeIcons.is_icon_grid() && !ViewMode::Tiles.is_icon_grid());
+        let json = serde_json::to_string(&ViewMode::ExtraLargeIcons).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ViewMode>(&json).unwrap(),
+            ViewMode::ExtraLargeIcons
+        );
+    }
 
     #[test]
     fn round_trip_and_tolerant_loading() {
@@ -278,6 +449,54 @@ mod tests {
         let loaded = Settings::load(&dir);
         assert_eq!(loaded.window_size, Some([MIN_WINDOW[0], 10_000.0]));
         assert!(loaded.window_maximized);
+        // View, thumbnails, sort levels and the remembered size limit.
+        let mut s = Settings {
+            view_mode: ViewMode::LargeIcons,
+            icon_size: 120.0,
+            show_thumbnails: false,
+            sort_key: "rating".into(),
+            sort_ascending: false,
+            sort_then: vec![SortLevelSetting {
+                key: "size".into(),
+                ascending: false,
+            }],
+            size_limit: Some(crate::size_limit::SizeLimit {
+                min: Some(200 << 20),
+                max: None,
+                folders_too: false,
+            }),
+            ..Default::default()
+        };
+        s.save(&dir).unwrap();
+        assert_eq!(Settings::load(&dir), s);
+        s.view_mode = ViewMode::Tiles;
+        s.save(&dir).unwrap();
+        assert_eq!(Settings::load(&dir).view_mode, ViewMode::Tiles);
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"view_mode":"Nonsense","theme":"Light"}"#,
+        )
+        .unwrap();
+        // An unknown view falls back to Details; the rest is kept.
+        let loaded = Settings::load(&dir);
+        assert_eq!(loaded.view_mode, ViewMode::Details);
+        assert_eq!(loaded.theme, ThemeChoice::Light);
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"icon_size":9999.0,"sort_key":"size","sort_then":[{"key":"size","ascending":true},{"key":"bogus","ascending":true},{"key":"rating","ascending":false},{"key":"rating","ascending":true}],"size_limit":{"min":null,"max":null}}"#,
+        )
+        .unwrap();
+        let loaded = Settings::load(&dir);
+        assert_eq!(loaded.icon_size, ICON_SIZE_MAX);
+        assert_eq!(
+            loaded.sort_then,
+            vec![SortLevelSetting {
+                key: "rating".into(),
+                ascending: false
+            }]
+        );
+        assert_eq!(loaded.size_limit, None);
+        assert!(loaded.show_thumbnails);
         std::fs::write(dir.join("settings.json"), "{{{").unwrap();
         assert_eq!(Settings::load(&dir), Settings::default());
         std::fs::remove_dir_all(&dir).unwrap();

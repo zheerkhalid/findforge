@@ -927,3 +927,144 @@ fn sort_by_rating_puts_unrated_last_and_breaks_ties_by_name() {
     assert_eq!(SortKey::from_id("rating"), SortKey::Rating);
     assert_eq!(SortKey::Rating.id(), "rating");
 }
+
+/// Multi-level sorting against a plain reference comparator, with stars.
+#[test]
+fn sorting_by_several_levels() {
+    let idx = sample();
+    let q = parse("", None, &SearchOptions::default(), NOW).unwrap();
+    let cancel = AtomicBool::new(false);
+    let hits = search(&idx, &q, &cancel);
+    // Invented stars: some unrated (0).
+    let stars_of = |h: Hit| -> u8 { (idx.name(h).len() % 6) as u8 };
+    let folder = |h: Hit| -> String {
+        let e = idx.entry(h).unwrap();
+        idx.volumes[h.vol as usize].path(e.parent)
+    };
+    let ext = |h: Hit| -> String {
+        let e = idx.entry(h).unwrap();
+        idx.volumes[h.vol as usize].ext_of(e).to_string()
+    };
+    let reference = |levels: &[SortLevel], a: Hit, b: Hit| -> CmpOrdering {
+        let (ea, eb) = (idx.entry(a).unwrap(), idx.entry(b).unwrap());
+        for l in levels {
+            let dir = |c: CmpOrdering| if l.ascending { c } else { c.reverse() };
+            let c = match l.key {
+                SortKey::Name => dir(natural_cmp(idx.name(a), idx.name(b))),
+                SortKey::Size => dir(ea.size.cmp(&eb.size)),
+                SortKey::Modified => dir(ea.mtime.cmp(&eb.mtime)),
+                SortKey::Created => dir(ea.ctime.cmp(&eb.ctime)),
+                SortKey::Path => dir(natural_cmp(&folder(a), &folder(b))),
+                SortKey::Type => dir((!ea.is_dir(), ext(a)).cmp(&(!eb.is_dir(), ext(b)))),
+                SortKey::Rating => rating_rank(stars_of(a), l.ascending)
+                    .cmp(&rating_rank(stars_of(b), l.ascending)),
+            };
+            if c != CmpOrdering::Equal {
+                return c;
+            }
+        }
+        natural_cmp(idx.name(a), idx.name(b))
+            .then_with(|| natural_cmp(&folder(a), &folder(b)))
+            .then_with(|| a.cmp(&b))
+    };
+    let cases: Vec<Vec<SortLevel>> = vec![
+        vec![
+            SortLevel::new(SortKey::Rating, false),
+            SortLevel::new(SortKey::Size, false),
+        ],
+        vec![
+            SortLevel::new(SortKey::Rating, true),
+            SortLevel::new(SortKey::Name, false),
+        ],
+        vec![
+            SortLevel::new(SortKey::Type, true),
+            SortLevel::new(SortKey::Modified, false),
+        ],
+        vec![
+            SortLevel::new(SortKey::Path, false),
+            SortLevel::new(SortKey::Type, false),
+            SortLevel::new(SortKey::Created, true),
+        ],
+        vec![
+            SortLevel::new(SortKey::Size, true),
+            SortLevel::new(SortKey::Path, true),
+        ],
+    ];
+    for levels in cases {
+        let stars: Vec<u8> = hits.iter().map(|h| stars_of(*h)).collect();
+        let mut got = hits.clone();
+        sort_levels(&idx, &mut got, &levels, Some(&stars), &cancel);
+        let mut want = hits.clone();
+        want.sort_by(|a, b| reference(&levels, *a, *b));
+        let names = |v: &[Hit]| {
+            v.iter()
+                .map(|h| idx.name(*h).to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&got), names(&want), "{levels:?}");
+        assert_eq!(got, want, "{levels:?}");
+        // Stable: the same order whatever order the hits came in.
+        let mut shuffled = hits.clone();
+        shuffled.reverse();
+        let stars_r: Vec<u8> = shuffled.iter().map(|h| stars_of(*h)).collect();
+        sort_levels(&idx, &mut shuffled, &levels, Some(&stars_r), &cancel);
+        assert_eq!(shuffled, got, "{levels:?}");
+    }
+    // Unrated files come last in both directions.
+    for asc in [true, false] {
+        let stars: Vec<u8> = hits.iter().map(|h| stars_of(*h)).collect();
+        let mut got = hits.clone();
+        sort_levels(
+            &idx,
+            &mut got,
+            &[
+                SortLevel::new(SortKey::Rating, asc),
+                SortLevel::new(SortKey::Name, true),
+            ],
+            Some(&stars),
+            &cancel,
+        );
+        let s: Vec<u8> = got.iter().map(|h| stars_of(*h)).collect();
+        let first_unrated = s.iter().position(|x| *x == 0).unwrap();
+        assert!(s[first_unrated..].iter().all(|x| *x == 0), "{s:?}");
+        let rated = &s[..first_unrated];
+        assert!(rated
+            .windows(2)
+            .all(|w| if asc { w[0] <= w[1] } else { w[0] >= w[1] }));
+    }
+    // Without the stars every file counts as unrated; duplicates of a key
+    // are dropped (the first wins).
+    let mut a = hits.clone();
+    sort_levels(
+        &idx,
+        &mut a,
+        &[
+            SortLevel::new(SortKey::Rating, false),
+            SortLevel::new(SortKey::Size, true),
+            SortLevel::new(SortKey::Size, false),
+        ],
+        None,
+        &cancel,
+    );
+    let mut b = hits.clone();
+    b.sort_by(|x, y| {
+        let (ex, ey) = (idx.entry(*x).unwrap(), idx.entry(*y).unwrap());
+        ex.size
+            .cmp(&ey.size)
+            .then_with(|| natural_cmp(idx.name(*x), idx.name(*y)))
+            .then_with(|| natural_cmp(&folder(*x), &folder(*y)))
+            .then_with(|| x.cmp(y))
+    });
+    assert_eq!(a, b);
+    assert_eq!(
+        clean_levels(&[
+            SortLevel::new(SortKey::Size, true),
+            SortLevel::new(SortKey::Size, false),
+            SortLevel::new(SortKey::Name, true),
+        ]),
+        vec![
+            SortLevel::new(SortKey::Size, true),
+            SortLevel::new(SortKey::Name, true)
+        ]
+    );
+}

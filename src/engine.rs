@@ -181,6 +181,22 @@ pub struct SearchRequest {
     pub options: SearchOptions,
     pub sort: SortKey,
     pub ascending: bool,
+    /// Further sort levels after `sort` ("then by size"); usually empty.
+    pub then_by: Vec<query::SortLevel>,
+}
+
+impl SearchRequest {
+    /// Every sort level, the main one first.
+    pub fn levels(&self) -> Vec<query::SortLevel> {
+        let mut v = vec![query::SortLevel::new(self.sort, self.ascending)];
+        v.extend(self.then_by.iter().copied());
+        query::clean_levels(&v)
+    }
+
+    /// Whether any sort level is by rating.
+    pub fn sorts_by_rating(&self) -> bool {
+        self.sort == SortKey::Rating || self.then_by.iter().any(|l| l.key == SortKey::Rating)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -200,6 +216,9 @@ pub struct SearchResults {
     pub content: Option<query::ContentStats>,
     /// How the ratings were read, when the query filters or sorts by rating.
     pub rating: Option<RatingStats>,
+    /// An early answer while files are still being read (ratings): the
+    /// list as far as it is known; the final results follow.
+    pub provisional: bool,
 }
 
 /// Display data of one result.
@@ -275,6 +294,30 @@ struct Shared {
     /// fixed index (the demo), whose files are invented.
     read_files: AtomicBool,
     ratings: Arc<Ratings>,
+    /// Paths of files that changed since the window last asked (for its
+    /// thumbnail cache); collected only while `track_changes` is set.
+    changed: Mutex<ChangedPaths>,
+    track_changes: AtomicBool,
+}
+
+/// Paths the live updates touched; past a limit only "many" is remembered.
+#[derive(Default)]
+struct ChangedPaths {
+    paths: Vec<String>,
+    overflow: bool,
+}
+
+const CHANGED_LIMIT: usize = 4096;
+
+impl Shared {
+    fn note_changed(&self, path: String) {
+        let mut c = self.changed.lock().unwrap();
+        if c.paths.len() >= CHANGED_LIMIT {
+            c.overflow = true;
+        } else {
+            c.paths.push(path);
+        }
+    }
 }
 
 /// Handle to the running engine.
@@ -309,7 +352,7 @@ enum Begun {
 
 /// Does this search need the ratings of its results?
 fn needs_ratings(query: &query::Query, req: &SearchRequest) -> bool {
-    query.has_rating() || req.sort == SortKey::Rating
+    query.has_rating() || req.sorts_by_rating()
 }
 
 fn begin_search(index: &Index, req: &SearchRequest, cancel: &AtomicBool) -> Begun {
@@ -327,6 +370,7 @@ fn begin_search(index: &Index, req: &SearchRequest, cancel: &AtomicBool) -> Begu
                 query: None,
                 content: None,
                 rating: None,
+                provisional: false,
             }))
         }
     };
@@ -389,6 +433,7 @@ fn complete_search(
     ratings: &Ratings,
     cancel: &AtomicBool,
     stop: &AtomicBool,
+    publish: &dyn Fn(SearchResults),
 ) -> Option<SearchResults> {
     let mut extra = Extra::default();
     let mut hits = match content {
@@ -410,6 +455,36 @@ fn complete_search(
         let mut job = None;
         with_index(&mut |idx| job = Some(rating::rating_job(ratings, idx, &hits)));
         let mut job = job?;
+        if job.to_read() > 0 {
+            // Reading can take long: show the list at once with what is
+            // already known (unread files count as unrated, or are left out
+            // of rating: filters), so typing never waits for the disk.
+            let (early_hits, early_stars) = if query.has_rating() {
+                job.filter(hits.clone(), query.rating_ranges())
+            } else {
+                (hits.clone(), job.stars())
+            };
+            let early = Extra {
+                content: extra.content,
+                rating: None,
+                stars: Some(early_stars),
+            };
+            let mut out = None;
+            let q = query.clone();
+            let mut parts = Some((q, early_hits, early));
+            with_index(&mut |idx| {
+                if let Some((q, h, x)) = parts.take() {
+                    out = finish_search(idx, req, q, h, x, started, cancel);
+                }
+            });
+            if let Some(mut r) = out {
+                r.provisional = true;
+                publish(r);
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+        }
         let stats = job.run(ratings, cancel, stop);
         if cancel.load(Ordering::Relaxed) {
             return None;
@@ -452,11 +527,16 @@ fn finish_search(
             .map(|h| index.entry(*h).map(|e| e.size).unwrap_or(0))
             .sum()
     };
-    match (&extra.stars, req.sort) {
-        (Some(stars), SortKey::Rating) => {
-            query::sort_by_rating(index, &mut hits, stars, req.ascending, cancel)
+    let levels = req.levels();
+    if levels.len() > 1 {
+        query::sort_levels(index, &mut hits, &levels, extra.stars.as_deref(), cancel)
+    } else {
+        match (&extra.stars, req.sort) {
+            (Some(stars), SortKey::Rating) => {
+                query::sort_by_rating(index, &mut hits, stars, req.ascending, cancel)
+            }
+            _ => query::sort(index, &mut hits, req.sort, req.ascending, cancel),
         }
-        _ => query::sort(index, &mut hits, req.sort, req.ascending, cancel),
     }
     if cancel.load(Ordering::Relaxed) {
         return None;
@@ -471,6 +551,7 @@ fn finish_search(
         query: Some(Arc::new(query)),
         content: extra.content,
         rating: extra.rating,
+        provisional: false,
     })
 }
 
@@ -500,6 +581,7 @@ fn run_search(
                 ratings,
                 cancel,
                 &stop,
+                &|_| {},
             )
         }
     }
@@ -548,6 +630,14 @@ fn search_thread(index: Arc<RwLock<Index>>, slot: Arc<SearchSlot>, shared: Arc<S
                 // Reading files can take long: the index is not held meanwhile,
                 // so it keeps following the drives and the window stays quick.
                 let with_index = |f: &mut dyn FnMut(&Index)| f(&index.read().unwrap());
+                let publish = |r: SearchResults| {
+                    let mut st = slot.state.lock().unwrap();
+                    if st.request.is_none() {
+                        st.results = Some(r);
+                        drop(st);
+                        (shared.wake)();
+                    }
+                };
                 complete_search(
                     &with_index,
                     &req,
@@ -559,6 +649,7 @@ fn search_thread(index: Arc<RwLock<Index>>, slot: Arc<SearchSlot>, shared: Arc<S
                     &shared.ratings,
                     &slot.cancel,
                     &slot.rating_stop,
+                    &publish,
                 )
             }
         };
@@ -628,6 +719,8 @@ impl Engine {
             wake: Box::new(move || wake()),
             read_files: AtomicBool::new(false),
             ratings: ratings.clone(),
+            changed: Mutex::new(ChangedPaths::default()),
+            track_changes: AtomicBool::new(false),
         });
         let index = Arc::new(RwLock::new(index));
         ratings.start_threads(index.clone());
@@ -678,6 +771,21 @@ impl Engine {
         self.search.cancel.store(true, Ordering::SeqCst);
         drop(st);
         self.search.wake.notify_one();
+    }
+
+    /// Starts (or stops) collecting the paths that live updates change.
+    pub fn track_changes(&self, on: bool) {
+        self.shared.track_changes.store(on, Ordering::Relaxed);
+        if !on {
+            *self.shared.changed.lock().unwrap() = ChangedPaths::default();
+        }
+    }
+
+    /// Paths changed, moved or deleted since the last call, and whether
+    /// there were too many to list (then assume anything may have changed).
+    pub fn take_changed(&self) -> (Vec<String>, bool) {
+        let c = std::mem::take(&mut *self.shared.changed.lock().unwrap());
+        (c.paths, c.overflow)
     }
 
     /// The rating cache and readers of this engine.
@@ -1283,6 +1391,7 @@ impl Manager {
         let mut changed = false;
         let ratings = self.shared.ratings.clone();
         let track_ratings = !ratings.is_empty();
+        let track_changes = self.shared.track_changes.load(Ordering::Relaxed);
         {
             let mut idx = self.index.write().unwrap();
             if let Some(p) = Self::store_pos(&idx, &root) {
@@ -1293,7 +1402,19 @@ impl Manager {
                     if track_ratings {
                         invalidate_ratings(&ratings, store, c);
                     }
+                    if track_changes {
+                        if let Some(p) = changed_path(store, c) {
+                            self.shared.note_changed(p);
+                        }
+                    }
                     let applied = store.apply(c);
+                    if track_changes {
+                        if let Change::Upsert { frn, .. } = c {
+                            if let Some(slot) = store.slot_of(*frn) {
+                                self.shared.note_changed(store.path(slot));
+                            }
+                        }
+                    }
                     if track_ratings {
                         if let Change::Upsert { frn, .. } = c {
                             if let Some(slot) = store.slot_of(*frn) {
@@ -1572,6 +1693,16 @@ fn invalidate_ratings(ratings: &Ratings, store: &VolumeStore, change: &Change) {
     }
 }
 
+/// The path a change is about, as it was before the change.
+fn changed_path(store: &VolumeStore, change: &Change) -> Option<String> {
+    match change {
+        Change::Upsert { frn, .. } | Change::Delete { frn } | Change::Meta { frn, .. } => {
+            store.slot_of(*frn).map(|s| store.path(s))
+        }
+        Change::DeletePath { path } => Some(path.clone()),
+    }
+}
+
 /// Loads every saved index found in `dir` (command line searches).
 pub fn load_saved(dir: &Path) -> Index {
     let mut index = Index::default();
@@ -1637,6 +1768,7 @@ mod tests {
             options: SearchOptions::default(),
             sort: SortKey::Name,
             ascending: true,
+            then_by: Vec::new(),
         }
     }
 
@@ -1678,6 +1810,130 @@ mod tests {
         let gone = engine.rows(&[Hit { vol: 0, slot: 9999 }]);
         assert!(!gone[0].exists);
         engine.shutdown();
+    }
+
+    fn wait_for(engine: &Engine, id: u64) -> SearchResults {
+        let started = Instant::now();
+        loop {
+            if let Some(r) = engine.poll_results() {
+                if r.id == id && !r.provisional {
+                    return r;
+                }
+            }
+            assert!(started.elapsed() < Duration::from_secs(10), "no results");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// 1.2 bug: after a search that went wrong (bad syntax, nothing found,
+    /// looking inside files, a rating sort), clearing the box must list
+    /// everything again at once.
+    #[test]
+    fn clearing_the_box_after_any_search_shows_everything() {
+        let engine = Engine::with_index(tiny_index(), Box::new(|| {}));
+        let mut id = 0;
+        let mut run = |text: &str, sort: SortKey| {
+            id += 1;
+            let mut r = request(id, text);
+            r.sort = sort;
+            engine.submit(r);
+            wait_for(&engine, id)
+        };
+        let everything = run("", SortKey::Name).hits.len();
+        assert_eq!(everything, 3);
+        for (bad, sort) in [
+            ("size:abc", SortKey::Name),
+            ("rating:9", SortKey::Name),
+            ("\"unclosed", SortKey::Name),
+            ("regex:(", SortKey::Name),
+            ("content:invoice", SortKey::Name),
+            ("zebra quarterly", SortKey::Name),
+            ("<a|b", SortKey::Name),
+            ("jpg", SortKey::Rating),
+            ("", SortKey::Rating),
+        ] {
+            let _ = run(bad, sort);
+            let cleared = run("", SortKey::Name);
+            assert!(
+                cleared.error.is_none(),
+                "after {bad:?}: {:?}",
+                cleared.error
+            );
+            assert_eq!(cleared.hits.len(), everything, "after {bad:?}");
+        }
+        // Typing fast: only the newest search counts.
+        for (k, t) in ["b", "be", "bea", "beac", "beach"].iter().enumerate() {
+            engine.submit(request(100 + k as u64, t));
+        }
+        let last = wait_for(&engine, 104);
+        assert_eq!(last.hits.len(), 1);
+        engine.shutdown();
+    }
+
+    /// 1.2 bug: a search sorted by rating waited for every rating to be read
+    /// before showing anything. Now the list comes at once (provisional,
+    /// with what is known) and the final one follows.
+    #[test]
+    fn rating_sorts_answer_before_the_ratings_are_read() {
+        // A drive letter that does not exist: reading fails fast and no
+        // real file is touched.
+        let mut b = VolumeBuilder::new(VolumeMeta::new("Q:", VolumeKind::NtfsWalk));
+        b.set_root_frn(5);
+        b.push(10, 5, "Photos", attr::DIRECTORY, Meta::default());
+        for (i, n) in ["a.jpg", "b.jpg", "c.jpg"].iter().enumerate() {
+            b.push(
+                11 + i as u64,
+                10,
+                n,
+                0,
+                Meta {
+                    size: 10,
+                    mtime: 1,
+                    ctime: 1,
+                },
+            );
+        }
+        let index = Index {
+            volumes: vec![b.finish(&Excludes::default(), true)],
+            epoch: 1,
+        };
+        let ratings = Ratings::files(None);
+        let mut req = request(1, "");
+        req.sort = SortKey::Rating;
+        req.ascending = false;
+        req.then_by = vec![query::SortLevel::new(SortKey::Name, true)];
+        let cancel = AtomicBool::new(false);
+        let stop = AtomicBool::new(false);
+        let Begun::Slow {
+            query,
+            hits,
+            content,
+            started,
+        } = begin_search(&index, &req, &cancel)
+        else {
+            panic!("a rating sort reads ratings");
+        };
+        let early = std::cell::RefCell::new(Vec::new());
+        let done = complete_search(
+            &|f| f(&index),
+            &req,
+            query,
+            hits,
+            content,
+            started,
+            true,
+            &ratings,
+            &cancel,
+            &stop,
+            &|r| early.borrow_mut().push(r),
+        )
+        .unwrap();
+        let early = early.into_inner();
+        assert_eq!(early.len(), 1, "one early answer");
+        assert!(early[0].provisional);
+        assert_eq!(early[0].hits.len(), 4, "everything is listed at once");
+        assert!(!done.provisional);
+        assert_eq!(done.hits.len(), 4);
     }
 
     #[test]

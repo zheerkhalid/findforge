@@ -17,6 +17,7 @@ fn request(text: &str) -> SearchRequest {
         options: SearchOptions::default(),
         sort: SortKey::Name,
         ascending: true,
+        then_by: Vec::new(),
     }
 }
 

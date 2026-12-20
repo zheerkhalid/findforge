@@ -134,6 +134,7 @@ pub fn run(search: &CliSearch) -> i32 {
         },
         sort: search.sort,
         ascending: !search.descending,
+        then_by: Vec::new(),
     };
     let results = {
         let idx = engine.index().read().unwrap();

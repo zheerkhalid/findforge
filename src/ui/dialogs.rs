@@ -254,8 +254,10 @@ impl App {
                 ui.label(RichText::new("Search syntax").font(semibold(19.0)));
                 ui.add_space(2.0);
                 ui.label(
-                    RichText::new("Type words to match names. Click an example to try it.")
-                        .color(p.muted),
+                    RichText::new(
+                        "Type words to match names. Click an example to add it to the search box.",
+                    )
+                    .color(p.muted),
                 );
                 ui.add_space(8.0);
                 egui::ScrollArea::vertical()
@@ -302,8 +304,13 @@ impl App {
                 });
             });
         if let Some(q) = pick {
-            self.search = q;
-            self.filter = None;
+            // The example goes into the box, after what is already typed.
+            let typed = self.search.trim_end();
+            self.search = if typed.is_empty() {
+                q
+            } else {
+                format!("{typed} {q}")
+            };
             self.tab = super::app::Tab::Search;
             self.focus_search = true;
             close = true;

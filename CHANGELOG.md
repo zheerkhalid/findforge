@@ -3,6 +3,33 @@
 All notable changes to FindForge are listed here, newest first.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [1.3.0] - 2026-12-20
+
+### Added
+
+- **Views, as in File Explorer**: Details (as before, still the default), List, Tiles, Content, and Small, Medium, Large and Extra large icons. Switch with the View button above the results, the ⋯ menu, a right-click on empty space, or Ctrl+Shift+1…8 (Explorer's keys). The choice is remembered.
+- **Zoom with Ctrl+mouse wheel in every view**, in Explorer's order: Details → List → Small icons → Medium → Large → Extra large, with smooth sizes inside the icon range, and back again. Ctrl+Plus and Ctrl+Minus do the same, Ctrl+0 goes back to Details, and a zoom slider sits in the status bar. The item under the mouse stays where it is. The size is remembered.
+- **Thumbnails from Windows**, the same ones File Explorer shows: video frames, photos (also HEIC, WebP and camera RAW when a codec is installed), PDF and Office pages, fonts. Files without a thumbnail, and folders, show their Shell icon at the right size. Thumbnails are made in the background on a few worker threads, only for the items on screen (what scrolls away is dropped from the queue), kept in a memory cache with a size cap, and made again when the live index sees the file change. Network folders are never touched for thumbnails, and files kept online (OneDrive placeholders, offline files) only show what Windows already has in its thumbnail cache, so nothing is downloaded. Switch them off in Settings › Results and history › Show thumbnails.
+- **The preview pane shows the thumbnail of any file** that has one, large (768 pixels): videos, documents and every picture type. Pictures FindForge reads itself are still shown at full quality, now turned the way the camera's EXIF says. Videos also show their length and frame size, pictures their dimensions.
+- The icon views handle a million results smoothly: only what is visible is laid out, read and given a thumbnail. Arrow keys, Home/End and Page Up/Down move in two dimensions; Ctrl/Shift multi-select, rubber-band selection on empty space, double-click, the right-click menu, dragging out, rename and ratings work in every view. Names wrap to two lines with an ellipsis, right-to-left names included. Tiles and Content show name, type, size, date and rating.
+- **Sort by several columns**, for example rating, then size. Click a column header to sort by it (again to flip); **Shift+click** another header to add it as the next level (again to flip it), **Ctrl+Shift+click** to remove it. Headers show the direction and the level number. The **Sort by…** dialog (Sort button, ⋯ menu, right-click on empty space) lists the levels with their direction, up to five, to add, remove and reorder; it works in every view. In the search box: `sort:rating-desc,size-desc`. Every level is computed once before sorting, so it stays fast on big result sets; unrated files always come last in rating levels; ties end by name, then folder. The levels are remembered.
+- **A size limit without typing syntax**: the Size button above the results offers ≥ 1 MB, ≥ 100 MB, ≥ 200 MB, ≥ 1 GB, or a custom minimum and maximum with a unit. It combines with the search and the filter, works on the sizes in the index (instant on millions of files), and shows as a removable chip (“≥ 200 MB ✕”). Folders stay visible unless you tick “Hide folders too”. “Remember this limit” keeps it for the next start (the chip shows it); otherwise it lasts until you close FindForge.
+- **Help while you type**: suggestions for operators (`si` → `size:` with examples) and their values (sizes and units, ratings, date words, kinds, the extensions of the results, sort fields), taken with Tab or Enter. Operators are coloured softly in the search box.
+- **Clear messages for terms that are wrong**: the bad part is underlined in red and explained right above the results (“size:abc — size: expects something like >10mb …”), and the rest of the search still runs. When nothing matches, FindForge lists the filters that are on and offers **Clear filters**.
+- **Recent searches** under the search box when it is empty (on focus or Down arrow, or with the ▾ button), with Clear history; it follows Settings › Keep search history.
+- Clicking an example in the syntax help adds it to what is typed.
+
+### Fixed
+
+- **Searching as you type could stall** when the results were sorted by rating (or the search used `rating:`): the list waited until the rating of every file was read, so it seemed not to follow the typing at all. Now the list updates at once with the ratings already known, while the rest are read in the background (with progress and Stop), and then settles.
+- **Clearing the search box could leave the list empty** after such a search, because the empty search (all files) was waiting for all their ratings. Clearing now shows everything at once, also after a search with a syntax error, after `content:`, after nothing was found, and with the ✕ button, Backspace or Esc.
+- With the preview pane open, a search with no results no longer leaves a grey strip next to the list.
+- The build script no longer writes into the source folder (`docs/assets`); everything it makes stays in the build folder.
+
+### Changed
+
+- Dependencies updated.
+
 ## [1.2.0] - 2026-12-19
 
 ### Added

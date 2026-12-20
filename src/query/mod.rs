@@ -4,6 +4,7 @@
 //! runs that tree over every entry of the index on all processor cores, and
 //! `sort` orders the hits.
 
+pub mod assist;
 mod content;
 mod parse;
 mod text;
@@ -667,6 +668,210 @@ pub fn sort_by_rating(
     }
 }
 
+/// One level of a multi-level sort.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SortLevel {
+    pub key: SortKey,
+    pub ascending: bool,
+}
+
+impl SortLevel {
+    pub fn new(key: SortKey, ascending: bool) -> SortLevel {
+        SortLevel { key, ascending }
+    }
+}
+
+/// The most sort levels used at once.
+pub const MAX_SORT_LEVELS: usize = 5;
+
+/// Keeps the first occurrence of every key, at most [`MAX_SORT_LEVELS`].
+pub fn clean_levels(levels: &[SortLevel]) -> Vec<SortLevel> {
+    let mut out: Vec<SortLevel> = Vec::new();
+    for l in levels {
+        if !out.iter().any(|o| o.key == l.key) && out.len() < MAX_SORT_LEVELS {
+            out.push(*l);
+        }
+    }
+    out
+}
+
+/// Rank of every folder that contains a hit, in path order (one table per
+/// volume, indexed by slot; `u32::MAX` for folders that hold no hit).
+fn folder_rank_tables(index: &Index, hits: &[Hit]) -> Vec<Vec<u32>> {
+    let mut tables: Vec<Vec<u32>> = index
+        .volumes
+        .iter()
+        .map(|v| vec![u32::MAX; v.entries().len()])
+        .collect();
+    let mut dirs: Vec<(u16, u32)> = Vec::new();
+    for h in hits {
+        let Some(e) = index.entry(*h) else { continue };
+        if let Some(cell) = tables[h.vol as usize].get_mut(e.parent as usize) {
+            if *cell == u32::MAX {
+                *cell = 0;
+                dirs.push((h.vol, e.parent));
+            }
+        }
+    }
+    let mut paths: Vec<(String, u16, u32)> = dirs
+        .par_iter()
+        .map(|(v, slot)| (index.volumes[*v as usize].path(*slot), *v, *slot))
+        .collect();
+    paths.par_sort_unstable_by(|a, b| {
+        natural_cmp(&a.0, &b.0).then_with(|| (a.1, a.2).cmp(&(b.1, b.2)))
+    });
+    for (rank, (_, v, slot)) in paths.iter().enumerate() {
+        tables[*v as usize][*slot as usize] = rank as u32;
+    }
+    tables
+}
+
+/// The sortable key of one hit for one level, smaller first, with the
+/// direction already applied (descending levels are bit-inverted; rating
+/// levels keep unrated files last either way).
+fn level_key(
+    index: &Index,
+    h: Hit,
+    i: usize,
+    level: SortLevel,
+    stars: Option<&[u8]>,
+    ranks: &[Vec<u32>],
+) -> u64 {
+    let word = |b: &[u8]| u64::from_be_bytes(b.try_into().unwrap());
+    let e = index.entry(h);
+    let raw = match level.key {
+        SortKey::Name => word(&name_key::<8>(index.name(h))),
+        SortKey::Size => e.map(|e| e.size).unwrap_or(0),
+        SortKey::Modified => e.map(|e| e.mtime as u64).unwrap_or(0),
+        SortKey::Created => e.map(|e| e.ctime as u64).unwrap_or(0),
+        SortKey::Type => match e {
+            Some(e) if e.is_dir() => 0,
+            Some(e) => {
+                let ext = index.volumes[h.vol as usize].ext_of(e);
+                let mut b = [0u8; 8];
+                for (k, c) in ext.bytes().take(7).enumerate() {
+                    b[k + 1] = c;
+                }
+                b[0] = 1;
+                u64::from_be_bytes(b)
+            }
+            None => u64::MAX - 1,
+        },
+        SortKey::Path => e
+            .and_then(|e| ranks[h.vol as usize].get(e.parent as usize).copied())
+            .unwrap_or(u32::MAX) as u64,
+        SortKey::Rating => {
+            let s = stars.and_then(|s| s.get(i).copied()).unwrap_or(0);
+            return rating_rank(s, level.ascending);
+        }
+    };
+    if level.ascending {
+        raw
+    } else {
+        !raw
+    }
+}
+
+/// Where a rating sorts: 1..5 stars in the wanted direction, unrated last.
+pub fn rating_rank(stars: u8, ascending: bool) -> u64 {
+    match (stars, ascending) {
+        (0, _) => 6,
+        (s, true) => s.min(5) as u64,
+        (s, false) => 5 - s.min(5) as u64,
+    }
+}
+
+/// Sorts hits by several levels ("rating, then size"). `stars` holds the
+/// stars of every hit, in the order of `hits`, when a level sorts by rating
+/// (missing ratings count as unrated). Every key is computed once up front,
+/// so comparisons never touch the disk; ties after the last level go by
+/// name, then by folder path, then by position in the index, so the order
+/// is always the same.
+pub fn sort_levels(
+    index: &Index,
+    hits: &mut [Hit],
+    levels: &[SortLevel],
+    stars: Option<&[u8]>,
+    cancel: &AtomicBool,
+) {
+    let levels = clean_levels(levels);
+    if hits.len() < 2 {
+        return;
+    }
+    let stars = stars.filter(|s| s.len() == hits.len());
+    let l = levels.len();
+    let ranks = folder_rank_tables(index, hits);
+    // Per hit: one key per level, then the name prefix and the folder rank.
+    let width = l + 2;
+    let word = |b: &[u8]| u64::from_be_bytes(b.try_into().unwrap());
+    let mut keys = vec![0u64; hits.len() * width];
+    keys.par_chunks_mut(width)
+        .zip(hits.par_iter())
+        .enumerate()
+        .for_each(|(i, (k, h))| {
+            for (n, level) in levels.iter().enumerate() {
+                k[n] = level_key(index, *h, i, *level, stars, &ranks);
+            }
+            k[l] = word(&name_key::<8>(index.name(*h)));
+            k[l + 1] = index
+                .entry(*h)
+                .and_then(|e| ranks[h.vol as usize].get(e.parent as usize).copied())
+                .unwrap_or(u32::MAX) as u64;
+        });
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
+    let ext = |h: Hit| {
+        index
+            .entry(h)
+            .map(|e| index.volumes[h.vol as usize].ext_of(e))
+            .unwrap_or("")
+    };
+    let mut order: Vec<u32> = (0..hits.len() as u32).collect();
+    order.par_sort_unstable_by(|&a, &b| {
+        let (ka, kb) = (
+            &keys[a as usize * width..(a as usize + 1) * width],
+            &keys[b as usize * width..(b as usize + 1) * width],
+        );
+        let (ha, hb) = (hits[a as usize], hits[b as usize]);
+        for (n, level) in levels.iter().enumerate() {
+            let c = ka[n].cmp(&kb[n]).then_with(|| match level.key {
+                // Equal prefixes: settle names and long extensions in full.
+                SortKey::Name => {
+                    let c = natural_cmp(index.name(ha), index.name(hb));
+                    if level.ascending {
+                        c
+                    } else {
+                        c.reverse()
+                    }
+                }
+                SortKey::Type => {
+                    let c = ext(ha).cmp(ext(hb));
+                    if level.ascending {
+                        c
+                    } else {
+                        c.reverse()
+                    }
+                }
+                _ => CmpOrdering::Equal,
+            });
+            if c != CmpOrdering::Equal {
+                return c;
+            }
+        }
+        ka[l]
+            .cmp(&kb[l])
+            .then_with(|| natural_cmp(index.name(ha), index.name(hb)))
+            .then_with(|| ka[l + 1].cmp(&kb[l + 1]))
+            .then_with(|| ha.cmp(&hb))
+    });
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
+    let sorted: Vec<Hit> = order.iter().map(|&i| hits[i as usize]).collect();
+    hits.copy_from_slice(&sorted);
+}
+
 /// Compares two hits by name the way the results list does (for callers
 /// that merge or check order).
 pub fn compare_names(a: &str, b: &str) -> CmpOrdering {
@@ -772,6 +977,10 @@ pub fn syntax_help() -> Vec<(&'static str, &'static str)> {
         (
             "diacritics:résumé",
             "Accents must match exactly (normally resume also finds résumé).",
+        ),
+        (
+            "sort:rating-desc,size-desc",
+            "Sort by several columns: rating first, then size (also name, path, modified, created, type; -asc or -desc).",
         ),
     ]
 }

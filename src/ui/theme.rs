@@ -307,6 +307,12 @@ impl Icon {
     pub const SAVE: Icon = Icon("\u{E74E}");
     pub const PAGE: Icon = Icon("\u{E7C3}");
     pub const LIST: Icon = Icon("\u{EA37}");
+    /// "View": a grid of tiles (Segoe MDL2 GridView).
+    pub const GRID: Icon = Icon("\u{F0E2}");
+    /// "Sort" (Segoe MDL2 Sort).
+    pub const SORT: Icon = Icon("\u{E8CB}");
+    pub const ZOOM_IN: Icon = Icon("\u{E8A3}");
+    pub const ZOOM_OUT: Icon = Icon("\u{E71F}");
 
     /// The glyph, or an empty string when the icon font is unavailable.
     pub fn glyph(self) -> &'static str {

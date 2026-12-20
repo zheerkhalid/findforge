@@ -87,6 +87,46 @@ pub(super) struct Submitted {
     pub options: SearchOptions,
     pub sort: SortKey,
     pub ascending: bool,
+    pub then_by: Vec<query::SortLevel>,
+}
+
+/// What the search box holds, checked once per change of the text: the
+/// `sort:` terms taken out, and the terms the parser rejects (searched
+/// without them, and shown under the box).
+#[derive(Clone, Debug, Default)]
+pub(super) struct Checked {
+    pub key: String,
+    /// The text that is searched for.
+    pub text: String,
+    /// Sort levels written in the box (`sort:rating-desc,size`).
+    pub sort: Option<Vec<(String, bool)>>,
+    /// Bad terms: byte range in the box text and the parser's message.
+    pub bad: Vec<(std::ops::Range<usize>, String)>,
+}
+
+/// The size limit being edited in its popup.
+#[derive(Clone, Debug, Default)]
+pub(super) struct SizeEdit {
+    pub min: String,
+    pub min_unit: usize,
+    pub max: String,
+    pub max_unit: usize,
+    pub error: Option<String>,
+}
+
+/// Autocomplete under the search box.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Assist {
+    pub items: Vec<crate::query::assist::Suggestion>,
+    /// Recent searches are listed instead of suggestions.
+    pub history: bool,
+    pub selected: usize,
+    /// Closed with Esc (or a click elsewhere) until the text changes.
+    pub dismissed_for: Option<String>,
+    /// Caret position (bytes) seen last frame.
+    pub caret: usize,
+    /// A suggestion was picked: put the caret here (chars) next frame.
+    pub set_caret: Option<usize>,
 }
 
 /// Display data of the rows currently on screen.
@@ -154,6 +194,24 @@ pub struct App {
     pub(super) release_pointer: bool,
 
     pub(super) icons: IconCache,
+    pub(super) thumbs: super::thumbcache::ThumbTextures,
+    /// Geometry of the result view as last drawn (keyboard movement).
+    pub(super) grid: Option<super::layout::Grid>,
+    /// Scroll offset of the result view along its scrolling axis.
+    pub(super) grid_scroll: f32,
+    /// Rubber-band selection: start in content coordinates, and the
+    /// selection it started from (Ctrl adds to it).
+    pub(super) band: Option<(egui::Pos2, Option<HashSet<Hit>>)>,
+    /// After a zoom: the item that was under the mouse and its distance
+    /// from the top (or left) of the view, to keep it there.
+    pub(super) zoom_anchor: Option<(usize, f32)>,
+    /// The view or zoom changed at this time; saved once it rests.
+    pub(super) view_dirty_at: Option<Instant>,
+    pub(super) sort_open: bool,
+    pub(super) size_limit: crate::size_limit::SizeLimit,
+    pub(super) size_edit: SizeEdit,
+    pub(super) checked: Checked,
+    pub(super) assist: Assist,
     pub(super) type_names: std::collections::HashMap<(String, bool), String>,
     pub(super) preview: Preview,
 
@@ -236,6 +294,8 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>, options: Options, icon: egui::IconData) -> Self {
         let ctx = &cc.egui_ctx;
         theme::install(ctx);
+        // Ctrl+Plus / Ctrl+Minus zoom the results, not the whole window.
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let demo = options.demo;
         let mut settings = if demo {
             demo_settings()
@@ -315,6 +375,17 @@ impl App {
             list_view: (0.0, 0.0),
             release_pointer: false,
             icons: IconCache::new(tx.clone(), ctx.clone(), demo),
+            thumbs: super::thumbcache::ThumbTextures::new(demo, ctx.clone()),
+            grid: None,
+            grid_scroll: 0.0,
+            band: None,
+            zoom_anchor: None,
+            view_dirty_at: None,
+            sort_open: false,
+            size_limit: settings.size_limit.unwrap_or_default(),
+            size_edit: SizeEdit::default(),
+            checked: Checked::default(),
+            assist: Assist::default(),
             type_names: Default::default(),
             preview: Preview::default(),
             about_open: false,
@@ -351,6 +422,9 @@ impl App {
             submitted_busy: false,
             window_seen: (None, false),
         };
+        if !demo {
+            app.engine.track_changes(true);
+        }
         app.apply_rating_settings();
         app.apply_view(options.view.as_deref().unwrap_or("search"));
         app
@@ -400,6 +474,89 @@ impl App {
                 self.pending_demo_select = Some(DemoSelect::Rows(vec![1]));
             }
             "select" => self.pending_demo_select = Some(DemoSelect::Rows(vec![1, 2, 3, 5])),
+            // 1.3: views, thumbnails, sorting, the size limit, search help.
+            "large-icons" | "xl-icons" | "medium-icons" | "tiles" | "content" | "list" => {
+                use crate::settings::ViewMode;
+                let mode = match view {
+                    "xl-icons" => ViewMode::ExtraLargeIcons,
+                    "medium-icons" => ViewMode::MediumIcons,
+                    "tiles" => ViewMode::Tiles,
+                    "content" => ViewMode::Content,
+                    "list" => ViewMode::List,
+                    _ => ViewMode::LargeIcons,
+                };
+                self.settings.view_mode = mode;
+                self.settings.icon_size = mode.default_icon_size();
+                self.settings.preview = true;
+                self.search = "trip\\ | videos\\".into();
+                self.pending_demo_select =
+                    Some(DemoSelect::Rows(vec![if view == "tiles" { 3 } else { 0 }]));
+            }
+            "preview-video" => {
+                self.settings.preview = true;
+                self.search = "videos\\ ext:mp4;mov;mkv".into();
+                self.pending_demo_select = Some(DemoSelect::Rows(vec![1]));
+            }
+            "preview-picture" => {
+                self.settings.preview = true;
+                self.search = "trip\\ ext:jpg".into();
+                self.pending_demo_select = Some(DemoSelect::Rows(vec![2]));
+            }
+            "sort" => {
+                self.search = "\"Northern Echo\\\"".into();
+                if let Some(c) = self.settings.columns.iter_mut().find(|c| c.id == "rating") {
+                    c.visible = true;
+                }
+                self.settings.sort_key = "rating".into();
+                self.settings.sort_ascending = false;
+                self.settings.sort_then = vec![crate::settings::SortLevelSetting {
+                    key: "size".into(),
+                    ascending: false,
+                }];
+                self.sort_open = true;
+            }
+            "sort-columns" => {
+                self.search = "\"Northern Echo\\\"".into();
+                if let Some(c) = self.settings.columns.iter_mut().find(|c| c.id == "rating") {
+                    c.visible = true;
+                }
+                self.settings.sort_key = "rating".into();
+                self.settings.sort_ascending = false;
+                self.settings.sort_then = vec![crate::settings::SortLevelSetting {
+                    key: "size".into(),
+                    ascending: false,
+                }];
+                self.pending_demo_select = Some(DemoSelect::Rows(vec![1]));
+            }
+            "size-limit" => {
+                self.search.clear();
+                self.filter = Some("Video".into());
+                self.size_limit = crate::size_limit::SizeLimit {
+                    min: Some(200 << 20),
+                    max: None,
+                    folders_too: false,
+                };
+                self.settings.sort_key = "size".into();
+                self.settings.sort_ascending = false;
+            }
+            "no-match" => {
+                self.settings.preview = true;
+                self.search = "zebra crossing".into();
+            }
+            "rtl-icons" => {
+                self.settings.view_mode = crate::settings::ViewMode::LargeIcons;
+                self.settings.icon_size = 96.0;
+                self.search = "ڕاپۆرت | گۆرانی | تقرير | بەڵگە".into();
+                self.pending_demo_select = Some(DemoSelect::Rows(vec![1]));
+            }
+            "assist" => {
+                self.search = "report si".into();
+                self.pending_demo_select = None;
+            }
+            "bad-term" => {
+                self.search = "report size:abc".into();
+                self.pending_demo_select = Some(DemoSelect::Rows(vec![1]));
+            }
             "rating" => {
                 // The Rating column, sorted by rating, most stars first.
                 self.search = "\"Northern Echo\\Album 1\\\"".into();
@@ -469,11 +626,97 @@ impl App {
     }
 
     fn filter_query(&self) -> Option<String> {
-        let name = self.filter.as_ref()?;
-        self.all_filters()
-            .into_iter()
-            .find(|f| &f.name == name)
-            .map(|f| f.query)
+        let chosen = self.filter.as_ref().and_then(|name| {
+            self.all_filters()
+                .into_iter()
+                .find(|f| &f.name == name)
+                .map(|f| f.query)
+        });
+        crate::size_limit::combine(chosen, &self.size_limit)
+    }
+
+    /// Checks the search box text (once per change): `sort:` terms and bad
+    /// terms are taken out; what is left is searched.
+    pub(super) fn check_search(&mut self) {
+        let opts = self.search_options();
+        let key = format!("{}\u{1}{:?}", self.search, opts);
+        if self.checked.key == key {
+            return;
+        }
+        let mut checked = Checked {
+            key,
+            ..Default::default()
+        };
+        let mut text = self.search.clone();
+        if !opts.regex {
+            match crate::query::assist::split_sort(&text) {
+                Ok((rest, sort)) => {
+                    checked.sort = sort;
+                    if checked.sort.is_some() {
+                        text = rest;
+                    }
+                }
+                Err((range, message)) => {
+                    checked.bad.push((range.clone(), message));
+                    let mut t = self.search.clone();
+                    t.replace_range(range, "");
+                    text = t;
+                    if let Ok((rest, sort)) = crate::query::assist::split_sort(&text) {
+                        checked.sort = sort;
+                        text = rest;
+                    }
+                }
+            }
+        }
+        let lint = crate::query::assist::lint(&text, &opts, query_now());
+        if !lint.bad.is_empty() {
+            // Ranges of the bad terms in the box itself.
+            for b in &lint.bad {
+                let piece = &text[b.range.clone()];
+                if let Some(at) = self.search.find(piece) {
+                    checked.bad.push((at..at + piece.len(), b.message.clone()));
+                } else {
+                    checked.bad.push((0..0, b.message.clone()));
+                }
+            }
+            text = lint.rest;
+        }
+        checked.text = text;
+        self.checked = checked;
+    }
+
+    /// The sort levels in effect: written in the box, or chosen in the
+    /// headers / the Sort dialog.
+    pub(super) fn sort_levels(&self) -> Vec<(String, bool)> {
+        if let Some(s) = self.checked.sort.as_ref().filter(|s| !s.is_empty()) {
+            return s.clone();
+        }
+        let mut v = vec![(self.settings.sort_key.clone(), self.settings.sort_ascending)];
+        v.extend(
+            self.settings
+                .sort_then
+                .iter()
+                .map(|l| (l.key.clone(), l.ascending)),
+        );
+        v
+    }
+
+    /// Stores sort levels picked in the headers or the Sort dialog.
+    pub(super) fn set_sort_levels(&mut self, levels: Vec<(String, bool)>) {
+        let Some(((key, asc), rest)) = levels.split_first() else {
+            return;
+        };
+        self.settings.sort_key = key.clone();
+        self.settings.sort_ascending = *asc;
+        self.settings.sort_then = rest
+            .iter()
+            .map(|(k, a)| crate::settings::SortLevelSetting {
+                key: k.clone(),
+                ascending: *a,
+            })
+            .collect();
+        self.settings.repair();
+        self.save_settings();
     }
 
     pub(super) fn search_options(&self) -> SearchOptions {
@@ -491,12 +734,20 @@ impl App {
     /// Sends the current search to the search thread when it differs from
     /// what was sent last, or when the index changed (at most once a second).
     fn drive_search(&mut self, ctx: &egui::Context) {
+        self.check_search();
+        let levels: Vec<query::SortLevel> = self
+            .sort_levels()
+            .iter()
+            .map(|(k, a)| query::SortLevel::new(SortKey::from_id(k), *a))
+            .collect();
+        let levels = query::clean_levels(&levels);
         let want = Submitted {
-            text: self.search.clone(),
+            text: self.checked.text.clone(),
             filter: self.filter_query(),
             options: self.search_options(),
-            sort: SortKey::from_id(&self.settings.sort_key),
-            ascending: self.settings.sort_ascending,
+            sort: levels.first().map(|l| l.key).unwrap_or(SortKey::Name),
+            ascending: levels.first().map(|l| l.ascending).unwrap_or(true),
+            then_by: levels.iter().skip(1).copied().collect(),
         };
         let epoch = self.engine.epoch();
         let changed = self.submitted.as_ref() != Some(&want);
@@ -505,7 +756,10 @@ impl App {
             if looks_inside_files(&want) {
                 // Reading files is slow: never restart such a search while it
                 // runs, and repeat it rarely (or once the index is complete).
-                let finished = self.results.as_ref().map(|r| r.id) == Some(self.next_id);
+                let finished = self
+                    .results
+                    .as_ref()
+                    .is_some_and(|r| r.id == self.next_id && !r.provisional);
                 let index_ready = self.submitted_busy && !self.status.busy;
                 stale = finished
                     && (index_ready || self.last_submit.elapsed() > Duration::from_secs(60));
@@ -531,6 +785,7 @@ impl App {
                 options: want.options,
                 sort: want.sort,
                 ascending: want.ascending,
+                then_by: want.then_by.clone(),
             });
             self.submitted = Some(want);
             self.submitted_busy = self.status.busy;
@@ -574,7 +829,10 @@ impl App {
     /// running.
     pub(super) fn reading_files(&self) -> bool {
         self.submitted.as_ref().is_some_and(looks_inside_files)
-            && self.results.as_ref().map(|r| r.id) != Some(self.next_id)
+            && self
+                .results
+                .as_ref()
+                .is_none_or(|r| r.id != self.next_id || r.provisional)
     }
 
     /// The search sent last looks inside files (`content:`).
@@ -778,6 +1036,7 @@ impl App {
         let busy = self.results.is_none()
             || self.status.busy
             || self.icons.pending() > 0
+            || self.thumbs.pending() > 0
             || self.preview.loading();
         if !shot.requested && shot.frames > 40 && (!busy || shot.frames > 1500) {
             shot.requested = true;
@@ -862,15 +1121,114 @@ impl App {
         }
     }
 
+    /// Whether the suggestion list under the search box is showing.
+    pub(super) fn assist_open(&self) -> bool {
+        !self.assist.items.is_empty() || (self.assist.history && !self.history_items().is_empty())
+    }
+
+    /// The box has the keyboard (screenshots of the demo count as such: their
+    /// window may not be the active one).
+    fn assist_focus(&self) -> bool {
+        self.search_has_focus || (self.demo && self.taking_screenshot() && !self.search.is_empty())
+    }
+
+    /// Recent searches for the list under the box.
+    fn history_items(&self) -> Vec<String> {
+        if !self.settings.keep_history {
+            return Vec::new();
+        }
+        self.settings.history.iter().take(10).cloned().collect()
+    }
+
+    /// Closes the suggestions until the text changes (Esc, a click elsewhere).
+    pub(super) fn dismiss_assist(&mut self) {
+        self.assist.items.clear();
+        self.assist.history = false;
+        self.assist.dismissed_for = Some(self.search.clone());
+    }
+
+    /// Takes suggestion number `k`.
+    fn accept_suggestion(&mut self, k: usize) {
+        if self.assist.history {
+            if let Some(h) = self.history_items().get(k) {
+                self.search = h.clone();
+                self.assist.set_caret = Some(self.search.chars().count());
+            }
+            self.assist.history = false;
+            self.assist.items.clear();
+            return;
+        }
+        let Some(sug) = self.assist.items.get(k).cloned() else {
+            return;
+        };
+        let r = sug.replace.clone();
+        if r.start <= r.end
+            && r.end <= self.search.len()
+            && self.search.is_char_boundary(r.start)
+            && self.search.is_char_boundary(r.end)
+        {
+            self.search.replace_range(r.clone(), &sug.insert);
+            let caret = r.start + sug.insert.len();
+            self.assist.set_caret = Some(self.search[..caret].chars().count());
+        }
+        self.assist.items.clear();
+        self.assist.selected = 0;
+        self.tab = Tab::Search;
+    }
+
+    /// Extensions of the results on screen, for `ext:` suggestions.
+    fn recent_exts(&self) -> Vec<String> {
+        let mut v: Vec<String> = Vec::new();
+        for r in &self.row_cache.rows {
+            if !r.is_dir && !r.ext.is_empty() && !v.contains(&r.ext) {
+                v.push(r.ext.clone());
+                if v.len() >= 6 {
+                    break;
+                }
+            }
+        }
+        v
+    }
+
     fn search_box(&mut self, ui: &mut Ui) {
         let p = pal(ui);
         let width = (ui.available_width() - 470.0).clamp(260.0, 620.0);
         let enabled = !self.modal_open();
+        // Keys for the suggestion list, before the text box sees them.
+        if self.assist_open() && self.search_has_focus && enabled {
+            let n = if self.assist.history {
+                self.history_items().len()
+            } else {
+                self.assist.items.len()
+            };
+            let (up, down, tab, enter) = ui.input_mut(|i| {
+                (
+                    i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
+                    i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
+                    i.consume_key(egui::Modifiers::NONE, Key::Tab),
+                    i.consume_key(egui::Modifiers::NONE, Key::Enter),
+                )
+            });
+            if n > 0 {
+                if down {
+                    self.assist.selected = (self.assist.selected + 1) % n;
+                }
+                if up {
+                    self.assist.selected = (self.assist.selected + n - 1) % n;
+                }
+                if tab || enter {
+                    let k = self.assist.selected.min(n - 1);
+                    self.accept_suggestion(k);
+                }
+            }
+        }
         let frame = Frame::new()
             .fill(if p.dark { p.card } else { p.bg })
             .stroke(Stroke::new(
                 1.0_f32,
-                if self.search_has_focus {
+                if !self.checked.bad.is_empty() {
+                    p.danger.gamma_multiply(0.8)
+                } else if self.search_has_focus {
                     p.accent
                 } else {
                     p.border
@@ -878,6 +1236,9 @@ impl App {
             ))
             .corner_radius(CornerRadius::same(10))
             .inner_margin(Margin::symmetric(12, 6));
+        let bad: Vec<std::ops::Range<usize>> =
+            self.checked.bad.iter().map(|b| b.0.clone()).collect();
+        let colors = (p.text, p.accent, p.info, p.muted, p.danger);
         let out =
             frame.show(ui, |ui| {
                 ui.set_width(width);
@@ -892,15 +1253,28 @@ impl App {
                         None => "Search every file and folder".to_string(),
                     };
                     let edit_width = ui.available_width() - 88.0;
+                    // Operators in a soft colour, bad terms underlined in red
+                    // (right-to-left text is drawn by bidi instead).
+                    let mut layouter = |ui: &Ui, text: &str, wrap: f32| {
+                        let job = highlight_job(text, &bad, wrap, colors);
+                        ui.fonts(|f| f.layout_job(job))
+                    };
+                    let rtl = super::bidi::needs_native(&self.search);
                     let search = &mut self.search;
                     let mut output = ui
                         .add_enabled_ui(enabled, |ui| {
                             super::bidi::show_edit(ui, search, 16.0, p.text, |edit| {
-                                edit.id(egui::Id::new("search-box"))
+                                let edit = edit
+                                    .id(egui::Id::new("search-box"))
                                     .hint_text(RichText::new(hint).color(p.faint))
                                     .frame(false)
                                     .desired_width(edit_width)
-                                    .font(regular(16.0))
+                                    .font(regular(16.0));
+                                if rtl {
+                                    edit
+                                } else {
+                                    edit.layouter(&mut layouter)
+                                }
                             })
                         })
                         .inner;
@@ -914,13 +1288,38 @@ impl App {
                             output.state.cursor.set_char_range(Some(
                                 egui::text::CCursorRange::two(egui::text::CCursor::new(0), end),
                             ));
-                            output.state.store(ui.ctx(), resp.id);
+                            output.state.clone().store(ui.ctx(), resp.id);
                         }
                     }
+                    if let Some(c) = self.assist.set_caret.take() {
+                        resp.request_focus();
+                        output
+                            .state
+                            .cursor
+                            .set_char_range(Some(egui::text::CCursorRange::one(
+                                egui::text::CCursor::new(c),
+                            )));
+                        output.state.clone().store(ui.ctx(), resp.id);
+                    }
+                    let gained = resp.gained_focus();
                     self.search_has_focus = resp.has_focus();
                     if resp.changed() {
                         self.tab = Tab::Search;
                     }
+                    // The caret, as a byte offset, for the suggestions.
+                    let caret_chars = output
+                        .state
+                        .cursor
+                        .char_range()
+                        .map(|r| r.primary.index)
+                        .unwrap_or(self.search.chars().count());
+                    let caret = self
+                        .search
+                        .char_indices()
+                        .nth(caret_chars)
+                        .map(|(i, _)| i)
+                        .unwrap_or(self.search.len());
+                    self.update_assist(caret, gained, ui.input(|i| i.key_pressed(Key::ArrowDown)));
                     if !self.search.is_empty() {
                         if widgets::icon_button(ui, Icon::CLOSE, "Clear (Esc)").clicked() {
                             self.search.clear();
@@ -933,77 +1332,191 @@ impl App {
                     }
                     let hist = widgets::icon_button(ui, Icon::CHEVRON_DOWN, "Recent searches");
                     if hist.clicked() {
-                        self.history_open = !self.history_open;
+                        let open = !self.assist.history;
+                        self.assist.items.clear();
+                        self.assist.history = open;
+                        self.assist.selected = 0;
+                        self.assist.dismissed_for = None;
+                        self.focus_search = true;
                     }
                 });
             });
-        // Recent searches, right under the box.
-        if self.history_open {
-            let rect = out.response.rect;
-            let mut picked: Option<String> = None;
-            let area = egui::Area::new(egui::Id::new("history-popup"))
-                .order(egui::Order::Foreground)
-                .fixed_pos(rect.left_bottom() + vec2(0.0, 4.0))
-                .show(ui.ctx(), |ui| {
-                    Frame::new()
-                        .fill(p.card)
-                        .stroke(Stroke::new(1.0_f32, p.border))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::same(6))
-                        .show(ui, |ui| {
-                            ui.set_width(rect.width() - 12.0);
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            if self.settings.history.is_empty() {
-                                ui.label(
-                                    RichText::new("  Searches you run will be listed here.")
-                                        .color(p.faint),
+        self.assist_popup(ui, out.response.rect);
+    }
+
+    /// Works out the suggestions for the text and caret (when they change).
+    fn update_assist(&mut self, caret: usize, gained_focus: bool, down: bool) {
+        if !self.assist_focus() {
+            return;
+        }
+        if self.assist.dismissed_for.as_deref() == Some(self.search.as_str()) {
+            return;
+        }
+        self.assist.dismissed_for = None;
+        if self.search.trim().is_empty() {
+            self.assist.items.clear();
+            if gained_focus || down {
+                self.assist.history = true;
+            }
+            return;
+        }
+        if self.assist.history && self.assist.caret == caret {
+            return;
+        }
+        self.assist.history = false;
+        let text_changed = self.checked.key.split('\u{1}').next() != Some(self.search.as_str());
+        if caret == self.assist.caret && !text_changed && !self.assist.items.is_empty() {
+            return;
+        }
+        let items = crate::query::assist::suggest(&self.search, caret, &self.recent_exts());
+        // Nothing to add when the only suggestion is what is typed already.
+        let useless = items.len() == 1
+            && self.search.get(items[0].replace.clone()) == Some(items[0].insert.as_str());
+        self.assist.items = if useless { Vec::new() } else { items };
+        if caret != self.assist.caret {
+            self.assist.selected = 0;
+        }
+        self.assist.selected = self
+            .assist
+            .selected
+            .min(self.assist.items.len().saturating_sub(1));
+        self.assist.caret = caret;
+    }
+
+    /// The list of suggestions (or recent searches) under the search box.
+    fn assist_popup(&mut self, ui: &mut Ui, rect: Rect) {
+        if !self.assist_open() || !self.assist_focus() && !self.assist.history {
+            return;
+        }
+        let p = pal(ui);
+        let history = self.assist.history;
+        let rows: Vec<(String, String)> = if history {
+            self.history_items()
+                .into_iter()
+                .map(|h| (h, String::new()))
+                .collect()
+        } else {
+            self.assist
+                .items
+                .iter()
+                .map(|s| (s.label.clone(), s.detail.clone()))
+                .collect()
+        };
+        let mut picked: Option<usize> = None;
+        let mut clear_history = false;
+        let selected = self.assist.selected;
+        let area = egui::Area::new(egui::Id::new("assist-popup"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(rect.left_bottom() + vec2(0.0, 4.0))
+            .show(ui.ctx(), |ui| {
+                Frame::new()
+                    .fill(p.card)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.set_width(rect.width().max(380.0) - 12.0);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        if history {
+                            ui.label(RichText::new("  Recent searches").size(12.0).color(p.faint));
+                        }
+                        for (k, (label, detail)) in rows.iter().enumerate() {
+                            let (r, resp) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), 30.0),
+                                Sense::click(),
+                            );
+                            if k == selected || resp.hovered() {
+                                ui.painter().rect_filled(
+                                    r,
+                                    CornerRadius::same(7),
+                                    if k == selected { p.selected } else { p.hover },
                                 );
                             }
-                            for h in self.settings.history.iter().take(12) {
-                                let (r, resp) = ui.allocate_exact_size(
-                                    vec2(ui.available_width(), 30.0),
-                                    Sense::click(),
-                                );
-                                if resp.hovered() {
-                                    ui.painter().rect_filled(r, CornerRadius::same(7), p.hover);
-                                }
-                                ui.painter().text(
-                                    r.left_center() + vec2(14.0, 0.0),
-                                    Align2::CENTER_CENTER,
-                                    Icon::HISTORY.glyph(),
-                                    regular(13.0),
-                                    p.faint,
-                                );
+                            let icon = if history { Icon::HISTORY } else { Icon::SEARCH };
+                            ui.painter().text(
+                                r.left_center() + vec2(14.0, 0.0),
+                                Align2::CENTER_CENTER,
+                                icon.glyph(),
+                                regular(13.0),
+                                p.faint,
+                            );
+                            let label_w = if detail.is_empty() {
+                                r.width() - 40.0
+                            } else {
+                                170.0
+                            };
+                            widgets::text_in(
+                                ui,
+                                Rect::from_min_size(
+                                    r.min + vec2(30.0, 0.0),
+                                    vec2(label_w, r.height()),
+                                ),
+                                label,
+                                egui::FontId::monospace(13.5),
+                                if history { p.text } else { p.accent },
+                            );
+                            if !detail.is_empty() {
                                 widgets::text_in(
                                     ui,
                                     Rect::from_min_max(
-                                        r.min + vec2(30.0, 0.0),
+                                        r.min + vec2(30.0 + label_w + 8.0, 0.0),
                                         r.max - vec2(8.0, 0.0),
                                     ),
-                                    h,
-                                    regular(14.0),
-                                    p.text,
+                                    detail,
+                                    regular(12.5),
+                                    p.muted,
                                 );
-                                if resp.clicked() {
-                                    picked = Some(h.clone());
-                                }
+                            }
+                            if resp.clicked() {
+                                picked = Some(k);
+                            }
+                        }
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(if history {
+                                    "  ↑ ↓ to choose, Enter to search"
+                                } else {
+                                    "  ↑ ↓ to choose, Tab or Enter to complete, Esc to close"
+                                })
+                                .size(11.5)
+                                .color(p.faint),
+                            );
+                            if history {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Clear history")
+                                                    .size(12.0)
+                                                    .color(p.accent),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        clear_history = true;
+                                    }
+                                });
                             }
                         });
-                });
-            if let Some(h) = picked {
-                self.search = h;
-                self.tab = Tab::Search;
-                self.history_open = false;
-                self.focus_search = true;
-            } else if ui.input(|i| i.pointer.any_click())
-                && !area
-                    .response
-                    .rect
-                    .contains(ui.input(|i| i.pointer.interact_pos()).unwrap_or_default())
-                && !rect.contains(ui.input(|i| i.pointer.interact_pos()).unwrap_or_default())
-            {
-                self.history_open = false;
-            }
+                    });
+            });
+        if let Some(k) = picked {
+            self.accept_suggestion(k);
+            self.focus_search = true;
+        } else if clear_history {
+            self.settings.history.clear();
+            self.save_settings();
+            self.assist.history = false;
+        } else if ui.input(|i| i.pointer.any_click())
+            && !area
+                .response
+                .rect
+                .contains(ui.input(|i| i.pointer.interact_pos()).unwrap_or_default())
+            && !rect.contains(ui.input(|i| i.pointer.interact_pos()).unwrap_or_default())
+        {
+            self.dismiss_assist();
         }
     }
 
@@ -1209,7 +1722,10 @@ impl App {
                 self.toast("Rescanning…", false);
             }
         }
-        if escape {
+        if escape && self.search_has_focus && self.assist_open() && !self.modal_open() {
+            // Esc first closes the suggestions.
+            self.dismiss_assist();
+        } else if escape {
             if self.rename.is_some() {
                 self.rename = None;
             } else if self.confirm_delete.is_some() {
@@ -1401,6 +1917,86 @@ impl App {
     }
 }
 
+/// The search text laid out with operators in soft colours and bad terms
+/// underlined. `colors` = (text, operator, value, logic, error).
+fn highlight_job(
+    text: &str,
+    bad: &[std::ops::Range<usize>],
+    wrap: f32,
+    colors: (Color32, Color32, Color32, Color32, Color32),
+) -> egui::text::LayoutJob {
+    use crate::query::assist::{highlight, Tok};
+    use egui::text::{LayoutJob, TextFormat};
+    let (plain, op, value, logic, error) = colors;
+    let font = regular(16.0);
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = wrap;
+    if text.is_empty() {
+        return job;
+    }
+    // Colour per byte, then runs.
+    let mut color = vec![plain; text.len()];
+    let mut under = vec![false; text.len()];
+    for (r, t) in highlight(text) {
+        if r.end <= text.len() {
+            let c = match t {
+                Tok::Operator => op,
+                Tok::Value => value,
+                Tok::Logic => logic,
+                Tok::Quoted => plain,
+            };
+            for b in r {
+                color[b] = c;
+            }
+        }
+    }
+    for r in bad {
+        if r.end <= text.len() {
+            for b in r.clone() {
+                under[b] = true;
+                color[b] = error;
+            }
+        }
+    }
+    let mut start = 0;
+    let bounds: Vec<usize> = text
+        .char_indices()
+        .map(|(i, _)| i)
+        .skip(1)
+        .chain(std::iter::once(text.len()))
+        .collect();
+    for &end in &bounds {
+        let next_differs =
+            end == text.len() || color[end] != color[start] || under[end] != under[start];
+        if next_differs {
+            job.append(
+                &text[start..end],
+                0.0,
+                TextFormat {
+                    font_id: font.clone(),
+                    color: color[start],
+                    underline: if under[start] {
+                        Stroke::new(1.5_f32, error)
+                    } else {
+                        Stroke::NONE
+                    },
+                    ..Default::default()
+                },
+            );
+            start = end;
+        }
+    }
+    job
+}
+
+/// The current time, for checking dates in search terms.
+fn query_now() -> crate::query::Now {
+    crate::query::Now {
+        unix: sys::now_unix() as i64,
+        utc_offset_secs: sys::local_utc_offset(),
+    }
+}
+
 /// Whether a search reads file contents (`content:`).
 fn reads_content(s: &Submitted) -> bool {
     let has = |t: &str| t.to_ascii_lowercase().contains("content:");
@@ -1416,6 +2012,7 @@ fn looks_inside_files(s: &Submitted) -> bool {
     };
     reads_content(s)
         || s.sort == SortKey::Rating
+        || s.then_by.iter().any(|l| l.key == SortKey::Rating)
         || rating(&s.text)
         || s.filter.as_deref().is_some_and(rating)
 }
@@ -1539,7 +2136,29 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.status = self.engine.status();
         self.drain_messages(ctx);
+        self.thumbs.drain(ctx);
+        if !self.demo {
+            let (paths, overflow) = self.engine.take_changed();
+            if overflow {
+                self.thumbs.clear();
+                self.preview.forget();
+            } else if !paths.is_empty() {
+                for p in &paths {
+                    self.thumbs.invalidate(p);
+                    self.preview.forget_path(p);
+                }
+            }
+        }
         self.watch_window(ctx);
+        if self
+            .view_dirty_at
+            .is_some_and(|t| t.elapsed() > Duration::from_millis(600))
+        {
+            self.view_dirty_at = None;
+            self.save_settings();
+        } else if self.view_dirty_at.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(650));
+        }
         self.handle_close(ctx);
         self.handle_screenshot(ctx);
         self.drive_search(ctx);
@@ -1599,6 +2218,9 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.view_dirty_at.take().is_some() {
+            self.save_settings();
+        }
         self.save_window();
         self.desktop = None;
         self.engine.shutdown();

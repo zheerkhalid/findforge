@@ -53,7 +53,10 @@ FindForge indexes the names of every file and folder on your drives, keeps the i
 - Matches highlighted in every name, in any script
 - Name, path, size, dates and type; sortable columns and a column chooser
 - Ready-made filters: Audio, Video, Pictures, Documents, Compressed, Executables, Folders, and your own
-- Optional preview pane
+- Views like File Explorer: Details, List, Tiles, Content and Small to Extra large icons, with Windows thumbnails; Ctrl+mouse wheel zooms
+- Optional preview pane with big thumbnails of videos, documents and pictures, and video length and frame size
+- Sort by several columns (rating, then size…), and a size limit picked with two clicks
+- Suggestions while you type, and clear messages for terms that are wrong
 - Look inside plain-text files when you ask for it: `content:invoice`
 - File ratings: a Rating column with stars, sort by rating, `rating:>=4`, and set ratings yourself
 - Kurdish, Arabic, Persian and Hebrew shown properly, in the results and while you type: letters joined, right to left
@@ -114,8 +117,51 @@ FindForge indexes the names of every file and folder on your drives, keeps the i
 | `empty:` | Empty files and folders |
 | `rating:5`, `rating:>=4`, `rating:3..5` | Files rated with that many stars |
 | `rated:`, `rating:none` | Files with any rating, or with none |
+| `sort:rating-desc,size-desc` | Sort by rating, then by size (also name, path, type, modified, created; `-asc` or `-desc`) |
 
-Buttons next to the search box switch on match case, whole word, match path and regular expressions. The **?** button shows the full list.
+Buttons next to the search box switch on match case, whole word, match path and regular expressions. The **?** button shows the full list; click an example to add it to the search.
+
+While you type, FindForge suggests operators and their values (`si` → `size:`, then `>200mb`, `1mb..5mb`…); Tab or Enter takes one. A term it cannot understand is underlined in red and explained above the results, and the rest of the search still runs.
+
+<p align="center"><img src="docs/screenshots/autocomplete.png" alt="Suggestions while typing" width="49%" /> <img src="docs/screenshots/bad-term.png" alt="A term that is wrong, explained" width="49%" /></p>
+
+## 🗂️ Views and thumbnails
+
+Results can be shown the way File Explorer shows a folder: **Details** (the table, the default), **List**, **Tiles**, **Content**, and **Small**, **Medium**, **Large** and **Extra large icons**. Pick one with the **View** button above the results, the **⋯** menu, a right-click on empty space, or **Ctrl+Shift+1…8** like Explorer. **Ctrl+mouse wheel** zooms in every view, from Details through List and Small icons to Extra large icons (smoothly inside the icon sizes); Ctrl+Plus, Ctrl+Minus and Ctrl+0, and the slider in the status bar, do the same.
+
+<p align="center"><img src="docs/screenshots/large-icons.png" alt="Large icons with video thumbnails and the preview pane" width="820" /></p>
+
+<table>
+<tr>
+<td width="50%" align="center"><b>Tiles</b><br><img src="docs/screenshots/tiles.png" alt="Tiles" /></td>
+<td width="50%" align="center"><b>Details, with a video in the preview</b><br><img src="docs/screenshots/details-video.png" alt="Details view with a video thumbnail, its length and frame size" /></td>
+</tr>
+<tr>
+<td width="50%" align="center"><b>Extra large icons</b><br><img src="docs/screenshots/extra-large-icons.png" alt="Extra large icons" /></td>
+<td width="50%" align="center"><b>Content</b><br><img src="docs/screenshots/content.png" alt="Content view" /></td>
+</tr>
+<tr>
+<td width="50%" align="center"><b>List, with a picture in the preview</b><br><img src="docs/screenshots/list.png" alt="List view" /></td>
+<td width="50%" align="center"><b>Right-to-left names in Large icons</b><br><img src="docs/screenshots/rtl-icons.png" alt="Kurdish and Arabic names in Large icons" /></td>
+</tr>
+</table>
+
+- **Thumbnails come from Windows**, exactly as in Explorer: video frames, photos (HEIC, WebP and RAW too when the codec is installed), PDF and Office pages, fonts. Everything else, and folders, gets its Shell icon at the right size. They are made in the background for the items on screen only, cached in memory and refreshed when a file changes.
+- **Nothing slow, nothing downloaded**: network folders are skipped, and OneDrive files that are online-only show a thumbnail only if Windows already has one cached. Switch thumbnails off in Settings › Results and history.
+- **The preview pane** shows the thumbnail of any file, large; for videos also the length and frame size, for pictures the dimensions.
+- Every view is virtualised (a million results scroll smoothly), and keyboard (arrows in two dimensions, Home/End, Page Up/Down), multi-select, rubber-band selection, the right-click menu, dragging out, rename and ratings work everywhere. Long names wrap to two lines, right-to-left names included.
+
+## ↕️ Sorting by several columns
+
+Click a column header to sort by it; **Shift+click** another to sort by it next (“rating, then size”); Shift+click again flips it, **Ctrl+Shift+click** removes it. The headers show the order (↓1, ↓2…). The **Sort by…** dialog does the same in every view, with up to five levels; `sort:rating-desc,size-desc` in the search box works too. Unrated files always come last; ties end by name and folder, so the order never jumps.
+
+<p align="center"><img src="docs/screenshots/sort.png" alt="The Sort by dialog: rating, then size" width="820" /></p>
+
+## 📏 Size limit
+
+“Don't show files under 200 MB”, without typing `size:`: the **Size** button above the results has ≥ 1 MB, ≥ 100 MB, ≥ 200 MB, ≥ 1 GB and a custom minimum and maximum. The limit adds to the search and the filter, shows as a chip you can remove with one click, keeps folders visible unless you say otherwise, and can be remembered for the next start.
+
+<p align="center"><img src="docs/screenshots/size-limit.png" alt="Videos of at least 200 MB" width="820" /></p>
 
 ## ⭐ Ratings
 
@@ -124,7 +170,7 @@ FindForge reads the same star ratings File Explorer shows and writes: the Window
 <p align="center"><img src="docs/screenshots/rating.png" alt="The Rating column, sorted by rating" width="820" /></p>
 
 - **Rating column.** Off by default: right-click a column header (or use the **⋯** menu) to show it. Ratings are read for the rows on screen, in the background, and remembered until a file changes.
-- **Sort by rating.** Click the column header: five stars first, unrated files last, ties by name. FindForge reads the ratings of every result it has not read yet, with progress in the status bar and a **Stop** button. Only types that can store a rating are read, never folders or other files.
+- **Sort by rating.** Click the column header: five stars first, unrated files last, ties by name (Shift+click Size to sort equal ratings by size). The list appears at once with the ratings already known; FindForge reads the rest in the background, with progress in the status bar and a **Stop** button. Only types that can store a rating are read, never folders or other files.
 - **Search by rating.** `rating:5`, `rating:>=4`, `rating:3..5`, `rated:` (any rating) and `rating:none` (or `rating:0`). The rest of the search narrows the results first, so `holiday ext:jpg rating:>=4` only reads the holiday photos. `rating:<3` means one or two stars; `rating:` cannot be combined with `|` or `!`.
 - **Set a rating.** Right-click › **Rating** › 0 to 5 stars, on one file or many (also in the **⋯** menu). FindForge says so when a file cannot store a rating, is read-only or is open in another program.
 - **Keep ratings in the index.** In Settings › Ratings, choose folders whose ratings are read ahead of time, slowly and at low priority (pausable), so rating searches there are instant. Empty by default.

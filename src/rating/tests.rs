@@ -148,6 +148,7 @@ fn request(text: &str, sort: SortKey, ascending: bool) -> SearchRequest {
         options: SearchOptions::default(),
         sort,
         ascending,
+        then_by: Vec::new(),
     }
 }
 

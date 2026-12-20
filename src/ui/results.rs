@@ -111,14 +111,33 @@ fn name_job(
     mark: Color32,
     max_width: f32,
 ) -> LayoutJob {
-    let mut job = LayoutJob::default();
+    name_job_wrapped(name, ranges, color, mark, max_width, 14.0, 1, Align::LEFT)
+}
+
+/// Like [`name_job`], at a font size, wrapped to at most `rows` lines (the
+/// last cut with an ellipsis) and aligned.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn name_job_wrapped(
+    name: &str,
+    ranges: &[Range<usize>],
+    color: Color32,
+    mark: Color32,
+    max_width: f32,
+    size: f32,
+    rows: usize,
+    halign: Align,
+) -> LayoutJob {
+    let mut job = LayoutJob {
+        halign,
+        ..Default::default()
+    };
     let plain = TextFormat {
-        font_id: regular(14.0),
+        font_id: regular(size),
         color,
         ..Default::default()
     };
     let hot = TextFormat {
-        font_id: semibold(14.0),
+        font_id: semibold(size),
         color: mark,
         ..Default::default()
     };
@@ -138,8 +157,8 @@ fn name_job(
     }
     job.wrap = TextWrapping {
         max_width: max_width.max(8.0),
-        max_rows: 1,
-        break_anywhere: true,
+        max_rows: rows.max(1),
+        break_anywhere: rows <= 1,
         overflow_character: Some('…'),
     };
     job
@@ -202,7 +221,7 @@ fn content_note(c: &crate::query::ContentStats) -> String {
     note
 }
 
-enum RowEvent {
+pub(super) enum RowEvent {
     Click {
         index: usize,
         ctrl: bool,
@@ -230,6 +249,10 @@ impl App {
 
     fn hit_count(&self) -> usize {
         self.results.as_ref().map(|r| r.hits.len()).unwrap_or(0)
+    }
+
+    pub(super) fn hit_count_pub(&self) -> usize {
+        self.hit_count()
     }
 
     // ----------------------------------------------------------------------------------
@@ -267,16 +290,25 @@ impl App {
         self.anchor = Some(from);
     }
 
-    fn move_cursor(&mut self, delta: i64, shift: bool) {
+    /// Moves the cursor with a key, in the layout of the current view.
+    fn nav(&mut self, key: super::layout::Nav, shift: bool) {
         let n = self.hit_count();
-        if n == 0 {
-            return;
+        let mut g = self.grid.unwrap_or_else(|| {
+            super::layout::Grid::new(
+                crate::settings::ViewMode::Details,
+                16.0,
+                n,
+                800.0,
+                self.list_view.1,
+            )
+        });
+        g.n = n;
+        if let Some(next) = super::layout::navigate(&g, self.cursor, key) {
+            self.move_cursor_to(next, shift);
         }
-        let next = match self.cursor {
-            Some(c) => (c as i64 + delta).clamp(0, n as i64 - 1) as usize,
-            None if delta >= 0 => 0,
-            None => n - 1,
-        };
+    }
+
+    fn move_cursor_to(&mut self, next: usize, shift: bool) {
         if shift {
             self.select_range(next, false);
         } else {
@@ -715,8 +747,52 @@ impl App {
     // ----------------------------------------------------------------------------------
 
     pub(super) fn results_keys(&mut self, ctx: &egui::Context) {
+        use super::layout::Nav;
         let in_box = self.search_has_focus;
-        let page = ((self.list_view.1 / ROW_H).floor() as i64 - 1).max(1);
+        // The suggestions under the search box take the arrows and Enter.
+        let popup = in_box && self.assist_open();
+        // Views: Ctrl+Shift+1…8 as in File Explorer; zoom with Ctrl+Plus,
+        // Ctrl+Minus and Ctrl+0.
+        let (view_key, zoom_in, zoom_out, zoom_reset, left, right) = ctx.input(|i| {
+            let m = i.modifiers;
+            let digits = [
+                Key::Num1,
+                Key::Num2,
+                Key::Num3,
+                Key::Num4,
+                Key::Num5,
+                Key::Num6,
+                Key::Num7,
+                Key::Num8,
+            ];
+            let view = if m.command && m.shift {
+                digits
+                    .iter()
+                    .position(|k| i.key_pressed(*k))
+                    .map(|p| p as u8 + 1)
+            } else {
+                None
+            };
+            let plain_ctrl = m.command && !m.shift && !m.alt;
+            (
+                view,
+                plain_ctrl && (i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)),
+                plain_ctrl && i.key_pressed(Key::Minus),
+                plain_ctrl && i.key_pressed(Key::Num0),
+                i.key_pressed(Key::ArrowLeft) && !m.command,
+                i.key_pressed(Key::ArrowRight) && !m.command,
+            )
+        });
+        if let Some(n) = view_key.and_then(crate::settings::ViewMode::from_shortcut) {
+            self.set_view(n);
+        }
+        if zoom_in || zoom_out {
+            self.zoom_by(ctx, if zoom_in { 1.0 } else { -1.0 });
+            self.scroll_to_cursor = true;
+        }
+        if zoom_reset {
+            self.set_view(crate::settings::ViewMode::Details);
+        }
         let i = ctx.input(|i| {
             (
                 i.modifiers,
@@ -735,24 +811,35 @@ impl App {
             )
         });
         let (m, down, up, pgdn, pgup, home, end, enter, f2, del, a, b, pkey) = i;
+        let (down, up, enter) = if popup {
+            (false, false, false)
+        } else {
+            (down, up, enter)
+        };
         if down {
-            self.move_cursor(1, m.shift);
+            self.nav(Nav::Down, m.shift);
         }
         if up {
-            self.move_cursor(-1, m.shift);
+            self.nav(Nav::Up, m.shift);
         }
         if pgdn {
-            self.move_cursor(page, m.shift);
+            self.nav(Nav::PageDown, m.shift);
         }
         if pgup {
-            self.move_cursor(-page, m.shift);
+            self.nav(Nav::PageUp, m.shift);
         }
         if !in_box {
+            if left {
+                self.nav(Nav::Left, m.shift);
+            }
+            if right {
+                self.nav(Nav::Right, m.shift);
+            }
             if home {
-                self.move_cursor(-(self.hit_count() as i64), m.shift);
+                self.nav(Nav::Home, m.shift);
             }
             if end {
-                self.move_cursor(self.hit_count() as i64, m.shift);
+                self.nav(Nav::End, m.shift);
             }
             if del {
                 self.start_delete();
@@ -854,6 +941,7 @@ impl App {
                     .inner_margin(Margin::symmetric(24, 14)),
             )
             .show(ctx, |ui| {
+                self.search_problems(ui);
                 self.chips_row(ui);
                 ui.add_space(4.0);
                 Frame::new()
@@ -868,6 +956,57 @@ impl App {
                     });
             });
         self.columns_popup(ctx);
+        self.sort_dialog(ctx);
+    }
+
+    /// Terms of the search that the parser rejects: said plainly, while the
+    /// rest of the search runs without them.
+    fn search_problems(&mut self, ui: &mut Ui) {
+        if self.checked.bad.is_empty() {
+            return;
+        }
+        let p = pal(ui);
+        let (range, message) = self.checked.bad[0].clone();
+        let term = self.search.get(range).unwrap_or("").trim().to_string();
+        let more = self.checked.bad.len() - 1;
+        Frame::new()
+            .fill(p.danger.gamma_multiply(0.10))
+            .stroke(Stroke::new(1.0_f32, p.danger.gamma_multiply(0.5)))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(Icon::WARNING.glyph()).color(p.danger));
+                    if !term.is_empty() {
+                        ui.label(
+                            RichText::new(&term)
+                                .font(egui::FontId::monospace(13.0))
+                                .color(p.danger)
+                                .underline(),
+                        );
+                    }
+                    ui.label(RichText::new(&message).size(13.0).color(p.text));
+                    let rest = if more > 0 {
+                        format!("({more} more) Searching without these terms.")
+                    } else {
+                        "Searching without it.".to_string()
+                    };
+                    ui.label(RichText::new(rest).size(13.0).color(p.muted));
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Syntax help").size(13.0).color(p.accent),
+                            )
+                            .frame(false),
+                        )
+                        .clicked()
+                    {
+                        self.help_open = true;
+                    }
+                });
+            });
+        ui.add_space(4.0);
     }
 
     fn chips_row(&mut self, ui: &mut Ui) {
@@ -879,7 +1018,8 @@ impl App {
             |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 // Tools on the right first, so the chips know how much room is left.
-                let tools_width = 256.0;
+                let compact = ui.available_width() < 980.0;
+                let tools_width = if compact { 420.0 } else { 600.0 };
                 let chips_width = ui.available_width() - tools_width;
                 ui.allocate_ui_with_layout(
                     vec2(chips_width, 34.0),
@@ -893,6 +1033,7 @@ impl App {
                             )
                             .show(ui, |ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
+                                self.size_chip(ui);
                                 if widgets::chip(ui, "All", None, self.filter.is_none()).clicked() {
                                     self.filter = None;
                                     self.focus_search = true;
@@ -926,6 +1067,11 @@ impl App {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     self.more_menu(ui);
+                    ui.add_space(4.0);
+                    self.view_button(ui, compact);
+                    self.sort_button(ui, compact);
+                    self.size_button(ui, compact);
+                    ui.add_space(4.0);
                     if widgets::icon_button(ui, Icon::EXPORT, "Export the results (CSV or text)")
                         .clicked()
                     {
@@ -1064,6 +1210,15 @@ impl App {
                     }
                 }
                 ui.separator();
+                ui.menu_button(Icon::GRID.with("View"), |ui| self.view_menu_items(ui));
+                if ui
+                    .add(egui::Button::new(Icon::SORT.with("Sort by…")).frame(false))
+                    .clicked()
+                {
+                    act = Some(31);
+                    ui.memory_mut(|m| m.close_popup());
+                }
+                ui.separator();
                 let shown = self
                     .settings
                     .columns
@@ -1094,6 +1249,7 @@ impl App {
             Some(8) => self.show_properties(),
             Some(9) => self.open_with_selected(),
             Some(n @ 20..=25) => self.set_rating(n - 20),
+            Some(31) => self.sort_open = true,
             Some(30) => {
                 if let Some(c) = self.settings.columns.iter_mut().find(|c| c.id == "rating") {
                     c.visible = !c.visible;
@@ -1279,6 +1435,28 @@ impl App {
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // Zoom: Details … Extra large icons, like Ctrl+mouse wheel.
+                if ui.available_width() > 420.0 {
+                    let mut level = super::layout::zoom_level(
+                        self.settings.view_mode,
+                        self.settings.icon_size,
+                    );
+                    let before = level;
+                    ui.spacing_mut().slider_width = 90.0;
+                    let r = ui
+                        .add(
+                            egui::Slider::new(&mut level, 0.0..=super::layout::ZOOM_MAX)
+                                .show_value(false),
+                        )
+                        .on_hover_text(format!(
+                            "View: {} (Ctrl+mouse wheel, Ctrl+Plus, Ctrl+Minus; Ctrl+0 goes back to Details)",
+                            self.settings.view_mode.label()
+                        ));
+                    if r.changed() && level != before {
+                        self.set_zoom_level(level);
+                    }
+                    ui.label(small(Icon::ZOOM_IN.glyph().to_string(), p.faint));
+                }
                 let (text, color, spin) = index_summary(&self.status, p.ok, p.warn, p.muted);
                 let total = util::fmt_count(self.status.total_entries as u64);
                 ui.label(small(format!("{total} indexed"), p.faint));
@@ -1300,8 +1478,9 @@ impl App {
             rect.bottom() - 1.0,
             Stroke::new(1.0_f32, p.border),
         );
-        let sort = SortKey::from_id(&self.settings.sort_key);
-        let mut new_sort: Option<(String, bool)> = None;
+        let levels = self.sort_levels();
+        let multi = levels.len() > 1;
+        let mut new_sort: Option<(String, bool, bool)> = None;
         let mut resized = false;
         let mut open_chooser = false;
         for c in cols {
@@ -1314,8 +1493,14 @@ impl App {
             );
             let resp = ui
                 .interact(r, ui.id().with(("hdr", c.index)), Sense::click())
-                .on_hover_text(format!("Sort by {}", column_label(&id).to_lowercase()));
-            let active = SortKey::from_id(&id) == sort;
+                .on_hover_text(format!(
+                    "Sort by {}. Shift+click: then by this column (again to flip). Ctrl+Shift+click: remove it.",
+                    column_label(&id).to_lowercase()
+                ));
+            let level = levels
+                .iter()
+                .position(|(k, _)| SortKey::from_id(k) == SortKey::from_id(&id));
+            let active = level.is_some();
             let color = if active {
                 p.text
             } else if resp.hovered() {
@@ -1323,13 +1508,22 @@ impl App {
             } else {
                 p.faint
             };
-            let arrow = if !active {
-                ""
-            } else if self.settings.sort_ascending {
-                Icon::SORT_UP.glyph()
-            } else {
-                Icon::SORT_DOWN.glyph()
+            let arrow_glyph = match level {
+                None => String::new(),
+                Some(l) => {
+                    let g = if levels[l].1 {
+                        Icon::SORT_UP.glyph()
+                    } else {
+                        Icon::SORT_DOWN.glyph()
+                    };
+                    if multi {
+                        format!("{g}{}", l + 1)
+                    } else {
+                        g.to_string()
+                    }
+                }
             };
+            let arrow = arrow_glyph.as_str();
             let title = column_title(&id);
             if right_aligned {
                 widgets::text_in_right(
@@ -1349,16 +1543,8 @@ impl App {
                 );
             }
             if resp.clicked() {
-                new_sort = Some(if active {
-                    (id.clone(), !self.settings.sort_ascending)
-                } else {
-                    // Sizes, dates and ratings are most useful largest /
-                    // newest / most stars first.
-                    (
-                        id.clone(),
-                        !matches!(id.as_str(), "size" | "modified" | "created" | "rating"),
-                    )
-                });
+                let m = ui.input(|i| i.modifiers);
+                new_sort = Some((id.clone(), m.shift, m.command));
             }
             if resp.secondary_clicked() {
                 open_chooser = true;
@@ -1385,10 +1571,17 @@ impl App {
                 resized = true;
             }
         }
-        if let Some((key, asc)) = new_sort {
-            self.settings.sort_key = key;
-            self.settings.sort_ascending = asc;
-            self.save_settings();
+        if let Some((key, shift, ctrl)) = new_sort {
+            if self.checked.sort.is_some() {
+                self.toast(
+                    "The search box sorts with sort:. Remove it to sort with the column headers.",
+                    false,
+                );
+            } else {
+                let mut lv = levels.clone();
+                super::layout::header_click(&mut lv, &key, shift, ctrl);
+                self.set_sort_levels(lv);
+            }
         }
         if resized {
             self.save_settings();
@@ -1449,12 +1642,34 @@ impl App {
                     } else {
                         "No file with that text inside. content: reads plain-text files of up to 32 MB; check the other words of the search too."
                     }
-                } else if self.filter.is_some() {
-                    "No match with this filter. Try the All filter, or fewer words."
+                } else if self.filter.is_some() || self.size_limit.is_active() {
+                    "Nothing matches the search together with the filters. Clear them, or try fewer words."
                 } else {
                     "Check the spelling, or try fewer words. Terms are matched against names; add a backslash to match folders in the path."
                 };
-                widgets::empty_state(ui, Icon::SEARCH, p.muted, "Nothing found", hint);
+                // Say what narrowed the search down, and offer to undo it.
+                let mut active: Vec<String> = Vec::new();
+                if let Some(f) = &self.filter {
+                    active.push(format!("filter \"{f}\""));
+                }
+                if self.size_limit.is_active() {
+                    active.push(format!("size {}", self.size_limit.label()));
+                }
+                let title = if active.is_empty() {
+                    "No files match".to_string()
+                } else {
+                    format!("No files match with {}", active.join(" and "))
+                };
+                widgets::empty_state(ui, Icon::SEARCH, p.muted, &title, hint);
+                if !active.is_empty() {
+                    ui.vertical_centered(|ui| {
+                        if widgets::ghost_button(ui, &Icon::CLOSE.with("Clear filters")).clicked() {
+                            self.filter = None;
+                            self.set_size_limit(crate::size_limit::SizeLimit::default());
+                            self.focus_search = true;
+                        }
+                    });
+                }
                 return;
             }
             Some(_) => {}
@@ -1462,6 +1677,17 @@ impl App {
 
         let full = ui.available_rect_before_wrap();
         ui.set_clip_rect(full.intersect(ui.clip_rect()));
+        if self.settings.view_mode != crate::settings::ViewMode::Details {
+            self.grid_view(ui);
+            return;
+        }
+        // Ctrl+wheel: from Details to List and the icon views.
+        let (offset_now, _) = self.list_view;
+        self.zoom_results(ui, full, |pos| {
+            let y = pos.y - full.top() - HEADER_H;
+            let i = ((y + offset_now) / ROW_H).floor();
+            (i >= 0.0 && (i as usize) < total).then_some((i as usize, y.max(0.0)))
+        });
         let (header_rect, _) = ui.allocate_exact_size(vec2(full.width(), HEADER_H), Sense::hover());
         let cols = layout_columns(
             &self.settings.columns,
@@ -1474,6 +1700,11 @@ impl App {
         let mut area = egui::ScrollArea::vertical()
             .id_salt("results")
             .auto_shrink([false, false]);
+        if let Some((i, at)) = self.zoom_anchor.take().filter(|(i, _)| *i < total) {
+            // Back from another view: the item under the mouse stays put.
+            self.scroll_to_cursor = false;
+            area = area.vertical_scroll_offset((i as f32 * ROW_H - at).max(0.0));
+        }
         if self.scroll_to_cursor {
             self.scroll_to_cursor = false;
             if let Some(c) = self.cursor {
@@ -1491,7 +1722,22 @@ impl App {
         let mut events: Vec<RowEvent> = Vec::new();
         let offset_secs = self.utc_offset;
         ui.spacing_mut().item_spacing.y = 0.0;
+        let mut bg_menu = false;
+        let mut bg_click = false;
         let out = area.show_rows(ui, ROW_H, total, |ui, range| {
+            // The empty space below the rows: a click clears the selection,
+            // a right-click opens the view menu.
+            let viewport = ui.clip_rect();
+            let below = Rect::from_min_max(
+                pos2(viewport.left(), ui.min_rect().top() + total as f32 * ROW_H),
+                viewport.max,
+            );
+            if below.height() > 1.0 {
+                let bg = ui.interact(below, ui.id().with("below-rows"), Sense::click());
+                bg_menu = bg.secondary_clicked();
+                bg_click = bg.clicked();
+                bg.context_menu(|ui| self.view_menu_items(ui));
+            }
             // Fetch what is on screen (plus a margin) in one go.
             let cached = self.row_cache.results_id == results.id
                 && self.row_cache.epoch == self.engine.epoch()
@@ -1552,7 +1798,22 @@ impl App {
             }
         });
         self.list_view = (out.state.offset.y, out.inner_rect.height());
+        self.grid = Some(super::layout::Grid::new(
+            crate::settings::ViewMode::Details,
+            16.0,
+            total,
+            out.inner_rect.width(),
+            out.inner_rect.height(),
+        ));
+        if bg_click && !ui.input(|i| i.modifiers.command) {
+            self.selected.clear();
+        }
+        let _ = bg_menu;
+        self.run_row_events(ui, events);
+    }
 
+    /// Clicks, double-clicks, right-clicks and drags on items of any view.
+    pub(super) fn run_row_events(&mut self, ui: &mut Ui, events: Vec<RowEvent>) {
         for ev in events {
             match ev {
                 RowEvent::Click { index, ctrl, shift } => {

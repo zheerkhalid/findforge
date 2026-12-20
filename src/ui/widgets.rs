@@ -374,7 +374,8 @@ pub fn empty_state(ui: &mut Ui, icon: Icon, color: Color32, title: &str, text: &
         ui.label(RichText::new(title).font(semibold(18.0)).color(p.text));
         ui.add_space(2.0);
         ui.scope(|ui| {
-            ui.set_max_width(460.0);
+            // Never wider than the space there is (a narrow pane would grow).
+            ui.set_max_width(ui.available_width().min(460.0));
             ui.label(RichText::new(text).color(p.muted));
         });
         ui.add_space(8.0);
@@ -391,7 +392,8 @@ pub fn busy_state(ui: &mut Ui, title: &str, text: &str) {
         ui.label(RichText::new(title).font(semibold(18.0)));
         ui.add_space(2.0);
         ui.scope(|ui| {
-            ui.set_max_width(560.0);
+            // Never wider than the space there is (a narrow pane would grow).
+            ui.set_max_width(ui.available_width().min(560.0));
             ui.add(egui::Label::new(RichText::new(text).color(p.muted)).truncate());
         });
     });

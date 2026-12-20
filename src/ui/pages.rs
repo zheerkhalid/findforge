@@ -1010,8 +1010,19 @@ impl App {
                     setting(
                         ui,
                         "Keep search history",
-                        "Remember the last 50 searches on this PC.",
+                        "Remember the last 50 searches on this PC (listed under the search box).",
                         |ui| changed |= switch(ui, &mut self.settings.keep_history),
+                    );
+                    let mut thumbs = self.settings.show_thumbnails;
+                    setting(
+                        ui,
+                        "Show thumbnails",
+                        "Pictures, video frames and document pages from Windows, as in File Explorer, in the icon views and the preview. Network folders and files kept online (OneDrive) are never downloaded for this.",
+                        |ui| {
+                            if switch(ui, &mut thumbs) {
+                                self.set_thumbnails(thumbs);
+                            }
+                        },
                     );
                 });
                 ui.add_space(4.0);

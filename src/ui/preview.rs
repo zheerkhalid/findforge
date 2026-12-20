@@ -1,5 +1,9 @@
-//! The preview pane: facts about the focused result and, for pictures and
-//! text files, a look inside. Files are read on a background thread; in demo
+//! The preview pane: facts about the focused result and a look inside:
+//! pictures the program decodes itself at full quality, the Windows
+//! thumbnail (the same as File Explorer's: video frames, PDF, Office, HEIC,
+//! RAW… whatever handlers are installed) for everything else, text files,
+//! and the length and frame size of videos. Files are read on one
+//! background thread that always works on the newest selection; in demo
 //! mode nothing is read at all and invented content is shown instead.
 
 use super::app::{App, Msg};
@@ -17,6 +21,8 @@ use std::sync::mpsc::Sender;
 const MAX_IMAGE_BYTES: u64 = 40 << 20;
 const MAX_TEXT_BYTES: usize = 64 << 10;
 const MAX_SIDE: u32 = 1024;
+/// Size the Windows thumbnail is asked for, in pixels.
+const THUMB_PX: u32 = 768;
 
 /// What a background load produced.
 pub struct Loaded {
@@ -28,7 +34,11 @@ enum Content {
     Image {
         size: [usize; 2],
         rgba: Vec<u8>,
+        /// Size of the picture itself (0 x 0 when not known, e.g. the
+        /// thumbnail of a document).
         original: (u32, u32),
+        /// Extra facts: ("Length", "1:02:03"), ("Frame size", "1920 × 1080").
+        facts: Vec<(String, String)>,
     },
     Text {
         text: String,
@@ -43,8 +53,147 @@ pub struct Preview {
     path: String,
     loading: bool,
     texture: Option<(TextureHandle, (u32, u32))>,
+    facts: Vec<(String, String)>,
     text: Option<(String, bool)>,
     note: String,
+    worker: Option<Worker>,
+}
+
+/// What the background thread is asked to load.
+struct Job {
+    path: String,
+    ext: String,
+    size: u64,
+    thumbnails: bool,
+}
+
+/// The one preview thread: it takes the newest job only, so holding an
+/// arrow key never piles up work.
+struct Worker {
+    slot: std::sync::Arc<(std::sync::Mutex<Option<Job>>, std::sync::Condvar)>,
+}
+
+impl Worker {
+    fn start(tx: Sender<Msg>, ctx: egui::Context) -> Option<Worker> {
+        let slot: std::sync::Arc<(std::sync::Mutex<Option<Job>>, std::sync::Condvar)> =
+            Default::default();
+        let s = slot.clone();
+        std::thread::Builder::new()
+            .name("findforge-preview".into())
+            .spawn(move || {
+                crate::thumbs::init_sta_thread();
+                loop {
+                    let job = {
+                        let (m, cv) = &*s;
+                        let mut g = m.lock().unwrap();
+                        loop {
+                            if let Some(j) = g.take() {
+                                break j;
+                            }
+                            g = cv.wait(g).unwrap();
+                        }
+                    };
+                    if job.path.is_empty() {
+                        return; // asked to stop
+                    }
+                    let content = load(&job.path, &job.ext, job.size, job.thumbnails);
+                    if tx
+                        .send(Msg::Preview(Loaded {
+                            path: job.path,
+                            content,
+                        }))
+                        .is_err()
+                    {
+                        return;
+                    }
+                    ctx.request_repaint();
+                }
+            })
+            .ok()?;
+        Some(Worker { slot })
+    }
+
+    fn ask(&self, job: Job) {
+        let (m, cv) = &*self.slot;
+        *m.lock().unwrap() = Some(job);
+        cv.notify_one();
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.ask(Job {
+            path: String::new(),
+            ext: String::new(),
+            size: 0,
+            thumbnails: false,
+        });
+    }
+}
+
+/// Videos get their length and frame size from Windows.
+fn is_video_ext(ext: &str) -> bool {
+    icons::kind_of(ext, false) == icons::Kind::Video
+}
+
+/// Length and frame size (videos) or dimensions (pictures) as facts.
+fn media_facts(info: &crate::thumbs::MediaInfo, video: bool) -> Vec<(String, String)> {
+    let mut facts = Vec::new();
+    if let Some(d) = info.duration_100ns.filter(|d| *d > 0) {
+        facts.push(("Length".to_string(), crate::thumbs::fmt_duration(d)));
+    }
+    if let (Some(w), Some(h)) = (info.width, info.height) {
+        if w > 0 && h > 0 {
+            let label = if video { "Frame size" } else { "Dimensions" };
+            facts.push((label.to_string(), format!("{w} × {h}")));
+        }
+    }
+    facts
+}
+
+/// Decodes a picture at full quality, turned the way its EXIF says.
+fn decode(path: &str) -> Option<image::DynamicImage> {
+    use image::ImageDecoder;
+    let mut dec = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .into_decoder()
+        .ok()?;
+    let orientation = dec.orientation().ok();
+    let mut img = image::DynamicImage::from_decoder(dec).ok()?;
+    if let Some(o) = orientation {
+        img.apply_orientation(o);
+    }
+    Some(img)
+}
+
+/// The Windows thumbnail of any file, with the facts the property system
+/// knows. Network paths are left alone; cloud placeholders only show what
+/// is already in Explorer's cache (nothing is downloaded).
+fn shell_preview(path: &str, ext: &str) -> Option<Content> {
+    use crate::thumbs::{access_for, media_info, shell_image, Access, Want};
+    let access = access_for(path);
+    if access == Access::Skip {
+        return None;
+    }
+    let img = shell_image(path, THUMB_PX, Want::Thumbnail, access == Access::CacheOnly)?;
+    let video = is_video_ext(ext);
+    let info = media_info(path, access);
+    let original = match (info.width, info.height) {
+        (Some(w), Some(h)) if !video => (w, h),
+        _ => (0, 0),
+    };
+    let mut facts = media_facts(&info, video);
+    if original != (0, 0) {
+        facts.retain(|f| f.0 != "Dimensions");
+    }
+    Some(Content::Image {
+        size: [img.width as usize, img.height as usize],
+        rgba: img.rgba,
+        original,
+        facts,
+    })
 }
 
 pub fn is_image_ext(ext: &str) -> bool {
@@ -100,13 +249,15 @@ pub fn is_text_ext(ext: &str) -> bool {
     )
 }
 
-fn load(path: &str, ext: &str, size: u64) -> Content {
+fn load(path: &str, ext: &str, size: u64, thumbnails: bool) -> Content {
     if is_image_ext(ext) {
-        if size > MAX_IMAGE_BYTES {
-            return Content::Nothing("This picture is too large to preview.".into());
-        }
-        return match image::open(path) {
-            Ok(img) => {
+        let decoded = if size > MAX_IMAGE_BYTES {
+            None
+        } else {
+            decode(path)
+        };
+        return match decoded {
+            Some(img) => {
                 let original = (img.width(), img.height());
                 let img = if img.width() > MAX_SIDE || img.height() > MAX_SIDE {
                     img.thumbnail(MAX_SIDE, MAX_SIDE)
@@ -118,9 +269,20 @@ fn load(path: &str, ext: &str, size: u64) -> Content {
                     size: [rgba.width() as usize, rgba.height() as usize],
                     rgba: rgba.into_raw(),
                     original,
+                    facts: Vec::new(),
                 }
             }
-            Err(_) => Content::Nothing("This picture could not be read.".into()),
+            // Too large, or a kind the decoder does not know: Windows may.
+            None => thumbnails
+                .then(|| shell_preview(path, ext))
+                .flatten()
+                .unwrap_or_else(|| {
+                    Content::Nothing(if size > MAX_IMAGE_BYTES {
+                        "This picture is too large to preview.".into()
+                    } else {
+                        "This picture could not be read.".into()
+                    })
+                }),
         };
     }
     if is_text_ext(ext) {
@@ -155,6 +317,26 @@ fn load(path: &str, ext: &str, size: u64) -> Content {
             }
             Err(_) => Content::Nothing("This file could not be read.".into()),
         };
+    }
+    if thumbnails {
+        if let Some(c) = shell_preview(path, ext) {
+            return c;
+        }
+    }
+    if is_video_ext(ext) || icons::kind_of(ext, false) == icons::Kind::Picture {
+        // No picture, but the facts may still be known.
+        let access = crate::thumbs::access_for(path);
+        if access != crate::thumbs::Access::Skip {
+            let facts = media_facts(&crate::thumbs::media_info(path, access), is_video_ext(ext));
+            if !facts.is_empty() {
+                return Content::Image {
+                    size: [0, 0],
+                    rgba: Vec::new(),
+                    original: (0, 0),
+                    facts,
+                };
+            }
+        }
     }
     Content::Nothing(String::new())
 }
@@ -203,6 +385,25 @@ fn demo_picture(seed: u32) -> Content {
         size: [w, h],
         rgba,
         original: (4032, 2520),
+        facts: Vec::new(),
+    }
+}
+
+/// An invented video frame for the demo, with an invented length.
+fn demo_video(name: &str, size: u64) -> Content {
+    let img = crate::thumbs::demo_image(name, 1, 640, 360);
+    let secs = 60 + (size / 1_000_000) % 5400;
+    Content::Image {
+        size: [img.width as usize, img.height as usize],
+        rgba: img.rgba,
+        original: (0, 0),
+        facts: vec![
+            (
+                "Length".into(),
+                crate::thumbs::fmt_duration(secs * 10_000_000),
+            ),
+            ("Frame size".into(), "1920 × 1080".into()),
+        ],
     }
 }
 
@@ -224,13 +425,21 @@ impl Preview {
     }
 
     /// Makes the pane show `row` (starts loading if it is a different file).
-    pub fn show(&mut self, row: &Row, demo: bool, tx: &Sender<Msg>, ctx: &egui::Context) {
+    pub fn show(
+        &mut self,
+        row: &Row,
+        demo: bool,
+        thumbnails: bool,
+        tx: &Sender<Msg>,
+        ctx: &egui::Context,
+    ) {
         let path = row.full_path();
         if path == self.path {
             return;
         }
         self.path = path.clone();
         self.texture = None;
+        self.facts.clear();
         self.text = None;
         self.note.clear();
         self.loading = false;
@@ -240,30 +449,57 @@ impl Preview {
         let ext = row.ext.clone();
         if demo {
             // Invented content, made right here: nothing touches the disk.
-            let content = if is_image_ext(&ext) {
-                demo_picture(row.name.len() as u32 + row.size as u32 % 97)
-            } else if is_text_ext(&ext) {
-                demo_text(&row.name)
-            } else {
-                Content::Nothing(String::new())
-            };
+            let content =
+                if is_image_ext(&ext) || icons::kind_of(&ext, false) == icons::Kind::Picture {
+                    demo_picture(row.name.len() as u32 + row.size as u32 % 97)
+                } else if is_video_ext(&ext) && thumbnails {
+                    demo_video(&row.name, row.size)
+                } else if is_text_ext(&ext) {
+                    demo_text(&row.name)
+                } else {
+                    Content::Nothing(String::new())
+                };
             self.loaded(ctx, Loaded { path, content });
             return;
         }
-        if !is_image_ext(&ext) && !is_text_ext(&ext) {
+        let media = matches!(
+            icons::kind_of(&ext, false),
+            icons::Kind::Picture | icons::Kind::Video
+        );
+        if !thumbnails && !is_image_ext(&ext) && !is_text_ext(&ext) && !media {
             return;
         }
-        self.loading = true;
-        let (tx, ctx, size) = (tx.clone(), ctx.clone(), row.size);
-        std::thread::spawn(move || {
-            let content = load(&path, &ext, size);
-            let _ = tx.send(Msg::Preview(Loaded { path, content }));
-            ctx.request_repaint();
-        });
+        if self.worker.is_none() {
+            self.worker = Worker::start(tx.clone(), ctx.clone());
+        }
+        if let Some(w) = &self.worker {
+            self.loading = true;
+            w.ask(Job {
+                path,
+                ext,
+                size: row.size,
+                thumbnails,
+            });
+        }
     }
 
     pub fn clear(&mut self) {
+        let worker = self.worker.take();
         *self = Preview::default();
+        self.worker = worker;
+    }
+
+    /// Shows the file again from scratch next time (it changed on disk,
+    /// or the thumbnail setting changed).
+    pub fn forget(&mut self) {
+        self.path.clear();
+    }
+
+    /// Like [`Preview::forget`], when `path` is the file shown.
+    pub fn forget_path(&mut self, path: &str) {
+        if self.path.eq_ignore_ascii_case(path) {
+            self.path.clear();
+        }
     }
 
     /// Takes what the background thread produced (ignored if the pane has
@@ -278,10 +514,14 @@ impl Preview {
                 size,
                 rgba,
                 original,
+                facts,
             } => {
-                let image = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
-                let tex = ctx.load_texture("preview", image, egui::TextureOptions::LINEAR);
-                self.texture = Some((tex, original));
+                if size[0] > 0 && size[1] > 0 && rgba.len() == size[0] * size[1] * 4 {
+                    let image = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
+                    let tex = ctx.load_texture("preview", image, egui::TextureOptions::LINEAR);
+                    self.texture = Some((tex, original));
+                }
+                self.facts = facts;
             }
             Content::Text { text, truncated } => self.text = Some((text, truncated)),
             Content::Nothing(note) => self.note = note,
@@ -383,7 +623,13 @@ impl App {
             return;
         };
         let ctx = ui.ctx().clone();
-        self.preview.show(&row, self.demo, &self.tx, &ctx);
+        self.preview.show(
+            &row,
+            self.demo,
+            self.settings.show_thumbnails,
+            &self.tx,
+            &ctx,
+        );
         let content_terms = self
             .results
             .as_ref()
@@ -424,7 +670,7 @@ impl App {
         let avail = ui.available_width();
         if let Some((tex, original)) = &self.preview.texture {
             let size = tex.size_vec2();
-            let scale = (avail / size.x).min(260.0 / size.y).min(1.0);
+            let scale = (avail / size.x).min(300.0 / size.y).min(1.0);
             let shown = size * scale;
             Frame::new()
                 .fill(p.bg)
@@ -443,11 +689,13 @@ impl App {
                         );
                     });
                 });
-            ui.label(
-                RichText::new(format!("{} × {} pixels", original.0, original.1))
-                    .size(12.0)
-                    .color(p.faint),
-            );
+            if original.0 > 0 && original.1 > 0 {
+                ui.label(
+                    RichText::new(format!("{} × {} pixels", original.0, original.1))
+                        .size(12.0)
+                        .color(p.faint),
+                );
+            }
         } else if let Some((text, truncated)) = &self.preview.text {
             Frame::new()
                 .fill(p.bg)
@@ -515,6 +763,9 @@ impl App {
                     "Date created",
                     &util::fmt_time(row.ctime, self.utc_offset),
                 );
+                for (label, value) in &self.preview.facts {
+                    widgets::field(ui, label, value);
+                }
                 widgets::field(ui, "Folder", &row.dir);
                 let mut attrs = Vec::new();
                 use crate::index::flags;
@@ -593,7 +844,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let text = dir.join("a.txt");
         std::fs::write(&text, "line one\r\nline two\r\n").unwrap();
-        match load(&text.to_string_lossy(), "txt", 20) {
+        match load(&text.to_string_lossy(), "txt", 20, false) {
             Content::Text { text, truncated } => {
                 assert_eq!(text, "line one\nline two\n");
                 assert!(!truncated);
@@ -602,7 +853,7 @@ mod tests {
         }
         let big = dir.join("big.log");
         std::fs::write(&big, vec![b'a'; MAX_TEXT_BYTES + 500]).unwrap();
-        match load(&big.to_string_lossy(), "log", 0) {
+        match load(&big.to_string_lossy(), "log", 0, false) {
             Content::Text { text, truncated } => {
                 assert_eq!(text.len(), MAX_TEXT_BYTES);
                 assert!(truncated);
@@ -612,7 +863,7 @@ mod tests {
         let bin = dir.join("b.txt");
         std::fs::write(&bin, [1u8, 0, 2, 0]).unwrap();
         assert!(
-            matches!(load(&bin.to_string_lossy(), "txt", 4), Content::Nothing(n) if !n.is_empty())
+            matches!(load(&bin.to_string_lossy(), "txt", 4, false), Content::Nothing(n) if !n.is_empty())
         );
         // A tiny PNG made on the spot.
         let png = dir.join("p.png");
@@ -624,11 +875,12 @@ mod tests {
             image::ColorType::Rgba8,
         )
         .unwrap();
-        match load(&png.to_string_lossy(), "png", 100) {
+        match load(&png.to_string_lossy(), "png", 100, false) {
             Content::Image {
                 size,
                 rgba,
                 original,
+                ..
             } => {
                 assert_eq!(size, [2, 1]);
                 assert_eq!(original, (2, 1));
@@ -637,15 +889,15 @@ mod tests {
             _ => panic!("expected an image"),
         }
         assert!(matches!(
-            load(&png.to_string_lossy(), "png", MAX_IMAGE_BYTES + 1),
+            load(&png.to_string_lossy(), "png", MAX_IMAGE_BYTES + 1, false),
             Content::Nothing(_)
         ));
         assert!(matches!(
-            load(&dir.join("missing.txt").to_string_lossy(), "txt", 1),
+            load(&dir.join("missing.txt").to_string_lossy(), "txt", 1, false),
             Content::Nothing(_)
         ));
         assert!(
-            matches!(load(&text.to_string_lossy(), "zip", 1), Content::Nothing(n) if n.is_empty())
+            matches!(load(&text.to_string_lossy(), "zip", 1, false), Content::Nothing(n) if n.is_empty())
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
