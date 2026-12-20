@@ -253,7 +253,11 @@ impl App {
                         query.as_deref(),
                     );
                 }
-                let resp = resp.on_hover_text_at_pointer(row.name.as_str());
+                let is_cursor = self.cursor == Some(index);
+                if is_cursor {
+                    self.cursor_rect = Some(body);
+                }
+                let resp = self.with_path_tip(ui, resp, &row, is_cursor);
                 let m = ui.input(|i| i.modifiers);
                 if resp.double_clicked() {
                     events.push(RowEvent::Open(index));
@@ -639,6 +643,23 @@ impl App {
         let mut thumbs = self.settings.show_thumbnails;
         if ui.checkbox(&mut thumbs, "Show thumbnails").changed() {
             self.set_thumbnails(thumbs);
+            ui.close_menu();
+        }
+        ui.separator();
+        let label = if self.settings.sidebar_pinned {
+            "Unpin the sidebar"
+        } else {
+            "Pin the sidebar"
+        };
+        if ui
+            .add(
+                egui::Button::new(super::theme::Icon::PIN.with(label))
+                    .shortcut_text("Ctrl+Shift+B")
+                    .frame(false),
+            )
+            .clicked()
+        {
+            self.toggle_sidebar_pin();
             ui.close_menu();
         }
     }

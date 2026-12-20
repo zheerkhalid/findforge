@@ -412,15 +412,43 @@ impl App {
         }
     }
 
+    /// "Show in folder": File Explorer at the folder of the selected items,
+    /// with them selected (one window per folder).
     pub(super) fn reveal_selected(&mut self) {
         let paths = self.action_paths();
-        let Some(first) = paths.first() else { return };
-        self.note_history();
-        if self.demo_blocked() {
+        if paths.is_empty() {
             return;
         }
-        if let Err(e) = shell::reveal(first) {
-            self.toast(e, true);
+        self.note_history();
+        if self.demo {
+            // Never open the real Explorer for invented files.
+            let folders = shell::group_by_parent(&paths).len();
+            self.toast(demo_reveal_notice(paths.len(), folders), false);
+            return;
+        }
+        match shell::reveal_many(&paths) {
+            Ok(o) => {
+                if o.folders_left_out > 0 {
+                    self.toast(
+                        format!(
+                            "Showed the first {} folders; {} more were left out.",
+                            shell::REVEAL_MAX_FOLDERS,
+                            o.folders_left_out
+                        ),
+                        false,
+                    );
+                } else if o.missing > 0 {
+                    self.toast(
+                        if o.missing == 1 {
+                            "One item no longer exists and was left out.".to_string()
+                        } else {
+                            format!("{} items no longer exist and were left out.", o.missing)
+                        },
+                        false,
+                    );
+                }
+            }
+            Err(e) => self.toast(e, true),
         }
     }
 
@@ -689,7 +717,7 @@ impl App {
         }
     }
 
-    fn shell_menu(&mut self, index: usize) {
+    fn shell_menu(&mut self, index: usize, at: Option<egui::Pos2>, pass: u64) {
         if let Some(h) = self.hit_at(index) {
             if !self.selected.contains(&h) {
                 self.select_only(index);
@@ -697,7 +725,9 @@ impl App {
                 self.cursor = Some(index);
             }
         }
-        if self.demo_blocked() {
+        if self.demo {
+            // Invented files have no Explorer menu: FindForge's own actions.
+            self.demo_menu = Some((at, pass));
             return;
         }
         // The clicked item first: the menu is built for its folder.
@@ -708,9 +738,10 @@ impl App {
                 paths.insert(0, c.clone());
             }
         }
-        let result = shell::context_menu(self.hwnd, &paths, true);
+        let result = shell::context_menu(self.hwnd, &paths, true, true);
         self.release_pointer = true;
         match result {
+            Ok(shell::MenuChoice::ShowInFolder) => self.reveal_selected(),
             Ok(shell::MenuChoice::Rename) => self.start_rename(),
             Ok(shell::MenuChoice::Rating(stars)) => self.set_rating(stars),
             Ok(shell::MenuChoice::Invoked(verb)) if verb == "delete" => {
@@ -867,8 +898,12 @@ impl App {
         if f2 {
             self.start_rename();
         }
-        if m.command && b {
+        // Ctrl+B bookmarks; Ctrl+Shift+B (the sidebar) is handled for every page.
+        if m.command && !m.shift && b {
             self.bookmark_current();
+        }
+        if m.command && m.shift && ctx.input(|i| i.key_pressed(Key::E)) {
+            self.reveal_selected();
         }
         if m.command && pkey {
             self.settings.preview = !self.settings.preview;
@@ -1141,103 +1176,158 @@ impl App {
             egui::PopupCloseBehavior::CloseOnClickOutside,
             |ui| {
                 ui.set_min_width(250.0);
-                let mut item = |ui: &mut Ui, n: u8, icon: Icon, label: &str, keys: &str| {
-                    let text = icon.with(label);
-                    let b = ui.add_enabled(
-                        has,
-                        egui::Button::new(text).shortcut_text(keys).frame(false),
-                    );
-                    if b.clicked() {
-                        act = Some(n);
-                        ui.memory_mut(|m| m.close_popup());
-                    }
-                };
-                item(ui, 1, Icon::OPEN, "Open", "Enter");
-                item(ui, 9, Icon::APP, "Open with…", "");
-                item(
-                    ui,
-                    2,
-                    Icon::FOLDER_OPEN,
-                    "Open containing folder",
-                    "Ctrl+Enter",
-                );
-                ui.separator();
-                item(ui, 3, Icon::COPY, "Copy", "Ctrl+C");
-                item(ui, 4, Icon::LINK, "Copy full path", "Ctrl+Shift+C");
-                item(ui, 5, Icon::DOCUMENT, "Copy name", "");
-                ui.separator();
-                item(ui, 6, Icon::RENAME, "Rename…", "F2");
-                item(ui, 7, Icon::DELETE, "Move to Recycle Bin…", "Del");
-                item(ui, 8, Icon::INFO, "Properties", "Alt+Enter");
-                ui.separator();
-                ui.label(RichText::new("Rating").size(12.0).color(p.faint));
-                for stars in (0..=5u8).rev() {
-                    let (r, resp) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
-                    let resp = if has {
-                        resp
-                    } else {
-                        resp.on_hover_text("Select files first.")
-                    };
-                    if resp.hovered() && has {
-                        ui.painter().rect_filled(r, CornerRadius::same(5), p.hover);
-                    }
-                    let stars_rect =
-                        Rect::from_min_size(r.min + vec2(8.0, 0.0), vec2(96.0, r.height()));
-                    let dim = if has { 1.0 } else { 0.4 };
-                    widgets::paint_stars(
-                        ui,
-                        stars_rect,
-                        stars,
-                        star_color(&p).gamma_multiply(dim),
-                        p.faint.gamma_multiply(0.7 * dim),
-                    );
-                    let label = match stars {
-                        0 => "No rating".to_string(),
-                        1 => "1 star".to_string(),
-                        n => format!("{n} stars"),
-                    };
-                    ui.painter().text(
-                        r.left_center() + vec2(110.0, 0.0),
-                        Align2::LEFT_CENTER,
-                        label,
-                        regular(13.0),
-                        if has { p.text } else { p.faint },
-                    );
-                    if resp.clicked() && has {
-                        act = Some(20 + stars);
-                        ui.memory_mut(|m| m.close_popup());
-                    }
-                }
-                ui.separator();
-                ui.menu_button(Icon::GRID.with("View"), |ui| self.view_menu_items(ui));
-                if ui
-                    .add(egui::Button::new(Icon::SORT.with("Sort by…")).frame(false))
-                    .clicked()
-                {
-                    act = Some(31);
-                    ui.memory_mut(|m| m.close_popup());
-                }
-                ui.separator();
-                let shown = self
-                    .settings
-                    .columns
-                    .iter()
-                    .any(|c| c.id == "rating" && c.visible);
-                let label = if shown {
-                    "Hide the Rating column"
-                } else {
-                    "Show the Rating column"
-                };
-                if ui
-                    .add(egui::Button::new(Icon::COLUMNS.with(label)).frame(false))
-                    .clicked()
-                {
-                    act = Some(30);
-                    ui.memory_mut(|m| m.close_popup());
-                }
+                self.action_items(ui, has, &mut act);
             },
         );
+        self.run_action(act);
+    }
+
+    /// Every action on the selection: the "more" button's menu and, in the
+    /// demo, the right-click menu (the real one is the Explorer menu).
+    fn action_items(&mut self, ui: &mut Ui, has: bool, act: &mut Option<u8>) {
+        let p = pal(ui);
+        let mut item = |ui: &mut Ui, n: u8, icon: Icon, label: &str, keys: &str| {
+            let text = icon.with(label);
+            let b = ui.add_enabled(
+                has,
+                egui::Button::new(text).shortcut_text(keys).frame(false),
+            );
+            if b.clicked() {
+                *act = Some(n);
+                ui.memory_mut(|m| m.close_popup());
+            }
+        };
+        item(ui, 1, Icon::OPEN, "Open", "Enter");
+        item(ui, 9, Icon::APP, "Open with…", "");
+        item(ui, 2, Icon::FOLDER_OPEN, "Show in folder", "Ctrl+Shift+E");
+        ui.separator();
+        item(ui, 3, Icon::COPY, "Copy", "Ctrl+C");
+        item(ui, 4, Icon::LINK, "Copy full path", "Ctrl+Shift+C");
+        item(ui, 5, Icon::DOCUMENT, "Copy name", "");
+        ui.separator();
+        item(ui, 6, Icon::RENAME, "Rename…", "F2");
+        item(ui, 7, Icon::DELETE, "Move to Recycle Bin…", "Del");
+        item(ui, 8, Icon::INFO, "Properties", "Alt+Enter");
+        ui.separator();
+        ui.label(RichText::new("Rating").size(12.0).color(p.faint));
+        for stars in (0..=5u8).rev() {
+            let (r, resp) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
+            let resp = if has {
+                resp
+            } else {
+                resp.on_hover_text("Select files first.")
+            };
+            if resp.hovered() && has {
+                ui.painter().rect_filled(r, CornerRadius::same(5), p.hover);
+            }
+            let stars_rect = Rect::from_min_size(r.min + vec2(8.0, 0.0), vec2(96.0, r.height()));
+            let dim = if has { 1.0 } else { 0.4 };
+            widgets::paint_stars(
+                ui,
+                stars_rect,
+                stars,
+                star_color(&p).gamma_multiply(dim),
+                p.faint.gamma_multiply(0.7 * dim),
+            );
+            let label = match stars {
+                0 => "No rating".to_string(),
+                1 => "1 star".to_string(),
+                n => format!("{n} stars"),
+            };
+            ui.painter().text(
+                r.left_center() + vec2(110.0, 0.0),
+                Align2::LEFT_CENTER,
+                label,
+                regular(13.0),
+                if has { p.text } else { p.faint },
+            );
+            if resp.clicked() && has {
+                *act = Some(20 + stars);
+                ui.memory_mut(|m| m.close_popup());
+            }
+        }
+        ui.separator();
+        ui.menu_button(Icon::GRID.with("View"), |ui| self.view_menu_items(ui));
+        if ui
+            .add(egui::Button::new(Icon::SORT.with("Sort by…")).frame(false))
+            .clicked()
+        {
+            *act = Some(31);
+            ui.memory_mut(|m| m.close_popup());
+        }
+        ui.separator();
+        let shown = self
+            .settings
+            .columns
+            .iter()
+            .any(|c| c.id == "rating" && c.visible);
+        let label = if shown {
+            "Hide the Rating column"
+        } else {
+            "Show the Rating column"
+        };
+        if ui
+            .add(egui::Button::new(Icon::COLUMNS.with(label)).frame(false))
+            .clicked()
+        {
+            *act = Some(30);
+            ui.memory_mut(|m| m.close_popup());
+        }
+    }
+
+    /// The demo's right-click menu (FindForge's own actions), at the mouse
+    /// or, for screenshots, next to the focused item.
+    pub(super) fn demo_menu_ui(&mut self, ctx: &egui::Context) {
+        let Some((at, born)) = self.demo_menu else {
+            return;
+        };
+        if self.tab != Tab::Search {
+            self.demo_menu = None;
+            return;
+        }
+        let pos = at
+            .or_else(|| {
+                self.cursor_rect
+                    .map(|r| r.left_top() + vec2(150.0, r.height() - 6.0))
+            })
+            .unwrap_or(pos2(420.0, 220.0));
+        let has = !self.selected.is_empty() || self.cursor.is_some();
+        let mut act = None;
+        let area = egui::Area::new(egui::Id::new("demo-context-menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .constrain(true)
+            .show(ctx, |ui| {
+                Frame::menu(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(250.0);
+                    ui.set_max_width(280.0);
+                    let p = pal(ui);
+                    ui.label(
+                        RichText::new("Demo: FindForge's actions. On real files this is the Explorer menu, with Show in folder at the top.")
+                            .size(11.5)
+                            .color(p.faint),
+                    );
+                    ui.separator();
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.spacing_mut().interact_size.y = 26.0;
+                    ui.spacing_mut().button_padding = vec2(6.0, 3.0);
+                    ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
+                        self.action_items(ui, has, &mut act);
+                    });
+                });
+            });
+        let fresh = ctx.cumulative_pass_nr() <= born + 1;
+        let pointer = ctx.input(|i| i.pointer.interact_pos());
+        let clicked_outside = ctx.input(|i| i.pointer.any_pressed())
+            && !pointer.is_some_and(|p| area.response.rect.contains(p));
+        if act.is_some() || (!fresh && clicked_outside) {
+            self.demo_menu = None;
+        }
+        self.run_action(act);
+    }
+
+    fn run_action(&mut self, act: Option<u8>) {
         match act {
             Some(1) => self.open_selected(),
             Some(2) => self.reveal_selected(),
@@ -1779,6 +1869,10 @@ impl App {
                     );
                 }
                 self.paint_row(ui, &p, rect, &cols, &row, query.as_deref(), offset_secs);
+                if is_cursor {
+                    self.cursor_rect = Some(rect);
+                }
+                let resp = self.with_path_tip(ui, resp, &row, is_cursor);
                 let m = ui.input(|i| i.modifiers);
                 if resp.double_clicked() {
                     events.push(RowEvent::Open(index));
@@ -1812,6 +1906,39 @@ impl App {
         self.run_row_events(ui, events);
     }
 
+    /// The full-path tooltip of an item, in every view. For screenshots
+    /// (`--view path-tooltip`) the focused item's tooltip is shown without
+    /// a mouse.
+    pub(super) fn with_path_tip(
+        &mut self,
+        ui: &Ui,
+        resp: egui::Response,
+        row: &crate::engine::Row,
+        is_cursor: bool,
+    ) -> egui::Response {
+        if self.force_path_tip && is_cursor && self.demo_menu.is_none() {
+            let tip = super::pathtip::build(row, self.utc_offset);
+            let at = resp.rect.left_bottom() + vec2(180.0, 6.0);
+            egui::show_tooltip_at(
+                ui.ctx(),
+                ui.layer_id(),
+                resp.id.with("forced-tip"),
+                at,
+                |ui| super::pathtip::show(ui, &tip),
+            );
+            return resp;
+        }
+        if !resp.hovered() || self.band.is_some() || self.demo_menu.is_some() {
+            return resp;
+        }
+        let offset = self.utc_offset;
+        let row = row.clone();
+        resp.on_hover_ui_at_pointer(move |ui| {
+            let tip = super::pathtip::build(&row, offset);
+            super::pathtip::show(ui, &tip);
+        })
+    }
+
     /// Clicks, double-clicks, right-clicks and drags on items of any view.
     pub(super) fn run_row_events(&mut self, ui: &mut Ui, events: Vec<RowEvent>) {
         for ev in events {
@@ -1836,7 +1963,11 @@ impl App {
                     self.select_only(index);
                     self.open_selected();
                 }
-                RowEvent::Menu(index) => self.shell_menu(index),
+                RowEvent::Menu(index) => {
+                    let at = ui.input(|i| i.pointer.interact_pos());
+                    let pass = ui.ctx().cumulative_pass_nr();
+                    self.shell_menu(index, at, pass);
+                }
                 RowEvent::Drag(index) => self.drag_out(index),
             }
         }
@@ -1999,6 +2130,17 @@ impl App {
                     }
                 }
             }
+            DemoSelect::Menu(rows) => {
+                for (k, r) in rows.iter().filter(|r| **r < n).enumerate() {
+                    if k == 0 {
+                        self.select_only(*r);
+                    } else if let Some(h) = self.hit_at(*r) {
+                        self.selected.insert(h);
+                    }
+                }
+                self.cursor = rows.first().copied().filter(|r| *r < n);
+                self.demo_menu = Some((None, u64::MAX - 1));
+            }
             DemoSelect::Rename(r) => {
                 self.select_only(r.min(n - 1));
                 self.start_rename();
@@ -2017,10 +2159,36 @@ impl App {
     }
 }
 
+/// What the demo says instead of opening Explorer.
+pub(super) fn demo_reveal_notice(items: usize, folders: usize) -> String {
+    let what = if items == 1 {
+        "the item".to_string()
+    } else {
+        format!("{items} items")
+    };
+    let windows = if folders == 1 {
+        "File Explorer".to_string()
+    } else {
+        format!("{folders} File Explorer windows (one per folder)")
+    };
+    format!(
+        "Demo: this would show {what} selected in {windows}. Nothing is opened for invented files."
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::settings::default_columns;
+
+    #[test]
+    fn demo_reveal_notice_counts_items_and_folders() {
+        assert_eq!(
+            demo_reveal_notice(1, 1),
+            "Demo: this would show the item selected in File Explorer. Nothing is opened for invented files."
+        );
+        assert!(demo_reveal_notice(3, 2).contains("3 items selected in 2 File Explorer windows"));
+    }
 
     #[test]
     fn columns_fill_the_width() {

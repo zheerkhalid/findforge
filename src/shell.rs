@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Gdi::{
     HBITMAP, HDC,
 };
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
+    GetShortPathNameW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
 };
 use windows::Win32::System::Com::{CoInitializeEx, IDataObject, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::DataExchange::{
@@ -33,10 +33,10 @@ use windows::Win32::UI::Shell::{
     BHID_DataObject, DefSubclassProc, IContextMenu, IContextMenu2, IContextMenu3,
     ILCreateFromPathW, ILFindLastID, ILFree, IShellFolder, IShellItemArray, RemoveWindowSubclass,
     SHBindToParent, SHCreateShellItemArrayFromIDLists, SHDoDragDrop, SHFileOperationW,
-    SHGetFileInfoW, SHObjectProperties, SHOpenFolderAndSelectItems, SetWindowSubclass,
-    CMF_CANRENAME, CMF_EXTENDEDVERBS, CMF_NORMAL, CMINVOKECOMMANDINFO, FOF_ALLOWUNDO,
-    FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE, GCS_VERBW, SHFILEINFOW,
-    SHFILEOPSTRUCTW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGFI_TYPENAME,
+    SHGetFileInfoW, SHObjectProperties, SHOpenFolderAndSelectItems, SHParseDisplayName,
+    SetWindowSubclass, CMF_CANRENAME, CMF_EXTENDEDVERBS, CMF_NORMAL, CMINVOKECOMMANDINFO,
+    FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE, GCS_VERBW,
+    SHFILEINFOW, SHFILEOPSTRUCTW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGFI_TYPENAME,
     SHGFI_USEFILEATTRIBUTES, SHOP_FILEPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -88,18 +88,207 @@ pub fn open_with(path: &str) -> Result<(), String> {
 
 /// Opens the folder that contains `path` in Explorer with the item selected.
 pub fn reveal(path: &str) -> Result<(), String> {
-    ensure_com();
-    let w = wide(path);
-    // SAFETY: the id list is created and freed here.
-    unsafe {
-        let pidl = ILCreateFromPathW(PCWSTR(w.as_ptr()));
-        if pidl.is_null() {
-            return Err(format!("\"{path}\" no longer exists."));
-        }
-        let r = SHOpenFolderAndSelectItems(pidl, None, 0);
-        ILFree(Some(pidl));
-        r.map_err(|e| format!("Explorer could not show it: {e}"))
+    reveal_many(&[path.to_string()]).map(|_| ())
+}
+
+/// The most Explorer windows one "Show in folder" opens (one per folder).
+pub const REVEAL_MAX_FOLDERS: usize = 8;
+
+/// Items to select in one Explorer window: everything in `items` lives
+/// directly in `folder`. `folder` is `None` for a drive root (or anything
+/// else without a parent), which is shown on its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevealGroup {
+    pub folder: Option<String>,
+    pub items: Vec<String>,
+}
+
+/// What "Show in folder" did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RevealOutcome {
+    /// Explorer windows opened (or brought forward with a new selection).
+    pub windows: usize,
+    /// Items that no longer exist (left out).
+    pub missing: usize,
+    /// Folders left out because more than [`REVEAL_MAX_FOLDERS`] were asked for.
+    pub folders_left_out: usize,
+}
+
+/// A path the shell can parse: no `\\?\` prefix (the shell does not
+/// understand it), backslashes only, no trailing backslash except on a root.
+pub fn shell_path(path: &str) -> String {
+    let p = path.replace('/', "\\");
+    let p = if let Some(rest) = p.strip_prefix("\\\\?\\UNC\\") {
+        format!("\\\\{rest}")
+    } else if let Some(rest) = p.strip_prefix("\\\\?\\") {
+        rest.to_string()
+    } else {
+        p
+    };
+    let trimmed = p.trim_end_matches('\\');
+    // `C:` alone is the current folder of drive C, not its root.
+    if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+        return format!("{trimmed}\\");
     }
+    if trimmed.is_empty() {
+        return p;
+    }
+    trimmed.to_string()
+}
+
+/// The folder that directly contains `path` (already a [`shell_path`]), or
+/// `None` for a drive root or a bare share (`\\\\server\\share`).
+fn parent_of(path: &str) -> Option<String> {
+    let cut = path.rfind('\\')?;
+    let parent = &path[..cut];
+    if parent.is_empty() {
+        return None;
+    }
+    // `\\\\server\\share\\x`: the parent is the share; `\\\\server\\share` has none.
+    if let Some(unc) = path.strip_prefix("\\\\") {
+        if unc.matches('\\').count() < 2 {
+            return None;
+        }
+        return Some(parent.to_string());
+    }
+    if parent.len() == 2 && parent.as_bytes()[1] == b':' {
+        // `C:\\x` -> `C:\\`; `C:\\` itself has no parent.
+        return (path.len() > 3).then(|| format!("{parent}\\"));
+    }
+    Some(parent.to_string())
+}
+
+/// Groups paths by the folder that contains them, so that one Explorer
+/// window opens per folder with all of its items selected. Folders compare
+/// without regard to case (as on Windows); groups keep the order in which
+/// their first item came, items keep their order, and repeats are dropped.
+pub fn group_by_parent(paths: &[String]) -> Vec<RevealGroup> {
+    let mut groups: Vec<RevealGroup> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in paths {
+        let path = shell_path(raw);
+        if path.is_empty() || !seen.insert(path.to_lowercase()) {
+            continue;
+        }
+        let folder = parent_of(&path);
+        let key = folder.as_ref().map(|f| f.to_lowercase());
+        let found = key.as_ref().and_then(|k| {
+            groups
+                .iter_mut()
+                .find(|g| g.folder.as_ref().map(|f| f.to_lowercase()).as_ref() == Some(k))
+        });
+        match found {
+            Some(g) => g.items.push(path),
+            None => groups.push(RevealGroup {
+                folder,
+                items: vec![path],
+            }),
+        }
+    }
+    groups
+}
+
+/// An id list owned here and freed on drop.
+struct Pidl(*mut ITEMIDLIST);
+
+impl Drop for Pidl {
+    fn drop(&mut self) {
+        // SAFETY: created by the shell's allocator (ILCreateFromPathW /
+        // SHParseDisplayName), freed once.
+        unsafe { ILFree(Some(self.0)) };
+    }
+}
+
+/// The shell's id list for a path, or `None` when it does not exist.
+///
+/// Tries `ILCreateFromPathW`, then `SHParseDisplayName`; for paths longer
+/// than the classic limit, which the shell may refuse, it then retries with
+/// the 8.3 short form of the path. No command line is built at any point,
+/// so odd names (quotes, commas, leading dashes) cannot be misread.
+fn pidl_for(path: &str) -> Option<Pidl> {
+    let w = wide(path);
+    // SAFETY: valid NUL-terminated strings; the result is owned by `Pidl`.
+    unsafe {
+        let p = ILCreateFromPathW(PCWSTR(w.as_ptr()));
+        if !p.is_null() {
+            return Some(Pidl(p));
+        }
+        let mut p: *mut ITEMIDLIST = std::ptr::null_mut();
+        if SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut p, 0, None).is_ok() && !p.is_null() {
+            return Some(Pidl(p));
+        }
+        if path.encode_utf16().count() >= 248 {
+            let long = if let Some(unc) = path.strip_prefix("\\\\") {
+                format!("\\\\?\\UNC\\{unc}")
+            } else {
+                format!("\\\\?\\{path}")
+            };
+            let lw = wide(&long);
+            let mut buf = vec![0u16; 32_768];
+            let n = GetShortPathNameW(PCWSTR(lw.as_ptr()), Some(&mut buf)) as usize;
+            if n > 0 && n < buf.len() {
+                let short = shell_path(&from_wide(&buf[..n]));
+                if short != path {
+                    let sw = wide(&short);
+                    let p = ILCreateFromPathW(PCWSTR(sw.as_ptr()));
+                    if !p.is_null() {
+                        return Some(Pidl(p));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Opens File Explorer at the folder of each item with the items selected:
+/// one window per folder (at most [`REVEAL_MAX_FOLDERS`]), every item of
+/// that folder selected. A folder is shown in its parent, selected. Uses
+/// `SHOpenFolderAndSelectItems`, never an `explorer /select,` command line.
+pub fn reveal_many(paths: &[String]) -> Result<RevealOutcome, String> {
+    ensure_com();
+    let groups = group_by_parent(paths);
+    let mut out = RevealOutcome {
+        folders_left_out: groups.len().saturating_sub(REVEAL_MAX_FOLDERS),
+        ..Default::default()
+    };
+    let mut last_error = None;
+    for g in groups.iter().take(REVEAL_MAX_FOLDERS) {
+        let items: Vec<Pidl> = g.items.iter().filter_map(|p| pidl_for(p)).collect();
+        out.missing += g.items.len() - items.len();
+        if items.is_empty() {
+            continue;
+        }
+        let folder = g.folder.as_deref().and_then(pidl_for);
+        // SAFETY: every id list outlives the call; the child ids point into
+        // the absolute id lists of `items`.
+        let r = unsafe {
+            match folder {
+                Some(f) if items.len() > 1 => {
+                    let children: Vec<*const ITEMIDLIST> = items
+                        .iter()
+                        .map(|i| ILFindLastID(i.0) as *const ITEMIDLIST)
+                        .collect();
+                    SHOpenFolderAndSelectItems(f.0, Some(&children), 0)
+                }
+                // One item (or a root): its own id list, which opens its
+                // parent with it selected.
+                _ => SHOpenFolderAndSelectItems(items[0].0, None, 0),
+            }
+        };
+        match r {
+            Ok(()) => out.windows += 1,
+            Err(e) => last_error = Some(e),
+        }
+    }
+    if out.windows == 0 {
+        return Err(match last_error {
+            Some(e) => format!("Explorer could not show it: {e}"),
+            None if paths.len() == 1 => format!("\"{}\" no longer exists.", paths[0]),
+            None => "These items no longer exist.".to_string(),
+        });
+    }
+    Ok(out)
 }
 
 /// Opens the Explorer properties sheet of a file or folder.
@@ -291,17 +480,29 @@ pub enum MenuChoice {
     Rename,
     /// "Rating" > a number of stars (0 removes the rating).
     Rating(u8),
+    /// "Show in folder": the caller opens Explorer with the items selected.
+    ShowInFolder,
 }
 
 /// Command ids of FindForge's own "Rating" submenu (above the shell's range).
 const RATING_BASE: u32 = 0x8000;
+/// Command id of FindForge's own "Show in folder" item.
+const SHOW_IN_FOLDER: u32 = 0x8010;
+/// The label of that item; the shortcut after the tab is shown right-aligned.
+pub const SHOW_IN_FOLDER_LABEL: &str = "Show in folder\tCtrl+Shift+E";
 
 /// Shows the real Explorer context menu for `paths` at the mouse position and
 /// runs what the user picks. All items must be in the same folder; items in
 /// other folders than the first are left out.
 ///
-/// With `rating`, a "Rating" submenu (0–5 stars) comes first.
-pub fn context_menu(window: isize, paths: &[String], rating: bool) -> Result<MenuChoice, String> {
+/// With `rating`, a "Rating" submenu (0–5 stars) comes first; with
+/// `show_in_folder`, a "Show in folder" item follows it.
+pub fn context_menu(
+    window: isize,
+    paths: &[String],
+    rating: bool,
+    show_in_folder: bool,
+) -> Result<MenuChoice, String> {
     ensure_com();
     let Some(first) = paths.first() else {
         return Ok(MenuChoice::None);
@@ -338,6 +539,7 @@ pub fn context_menu(window: isize, paths: &[String], rating: bool) -> Result<Men
             let _ = DestroyMenu(menu);
             return Err(e.to_string());
         }
+        let mut at = 0;
         if rating {
             if let Ok(sub) = CreatePopupMenu() {
                 let labels = [
@@ -358,15 +560,35 @@ pub fn context_menu(window: isize, paths: &[String], rating: bool) -> Result<Men
                     );
                 }
                 let title = wide("Rating");
-                let _ = InsertMenuW(
+                if InsertMenuW(
                     menu,
-                    0,
+                    at,
                     MF_BYPOSITION | MF_POPUP | MF_STRING,
                     sub.0 as usize,
                     PCWSTR(title.as_ptr()),
-                );
-                let _ = InsertMenuW(menu, 1, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
+                )
+                .is_ok()
+                {
+                    at += 1;
+                }
             }
+        }
+        if show_in_folder {
+            let label = wide(SHOW_IN_FOLDER_LABEL);
+            if InsertMenuW(
+                menu,
+                at,
+                MF_BYPOSITION | MF_STRING,
+                SHOW_IN_FOLDER as usize,
+                PCWSTR(label.as_ptr()),
+            )
+            .is_ok()
+            {
+                at += 1;
+            }
+        }
+        if at > 0 {
+            let _ = InsertMenuW(menu, at, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
         }
         MENU_HANDLERS.with(|h| {
             *h.borrow_mut() = (
@@ -390,7 +612,9 @@ pub fn context_menu(window: isize, paths: &[String], rating: bool) -> Result<Men
         let _ = RemoveWindowSubclass(hwnd(window), Some(menu_subclass), 0xF1D0);
         MENU_HANDLERS.with(|h| *h.borrow_mut() = (None, None));
         let mut choice = MenuChoice::None;
-        if (RATING_BASE..=RATING_BASE + 5).contains(&picked) {
+        if picked == SHOW_IN_FOLDER {
+            choice = MenuChoice::ShowInFolder;
+        } else if (RATING_BASE..=RATING_BASE + 5).contains(&picked) {
             choice = MenuChoice::Rating((picked - RATING_BASE) as u8);
         } else if picked >= FIRST {
             let id = (picked - FIRST) as usize;
@@ -792,10 +1016,114 @@ mod tests {
         assert!(has_own_icon("exe") && !has_own_icon("txt"));
     }
 
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn shell_paths_are_cleaned() {
+        assert_eq!(shell_path("C:\\a\\b\\"), "C:\\a\\b");
+        assert_eq!(shell_path("C:/a/b"), "C:\\a\\b");
+        assert_eq!(shell_path("\\\\?\\C:\\a\\b"), "C:\\a\\b");
+        assert_eq!(shell_path("\\\\?\\UNC\\srv\\share\\x"), "\\\\srv\\share\\x");
+        assert_eq!(shell_path("C:"), "C:\\");
+        assert_eq!(shell_path("C:\\"), "C:\\");
+        // Odd but legal names are kept exactly: no quoting, no trimming.
+        assert_eq!(shell_path("C:\\a\\\"q\", -x .txt"), "C:\\a\\\"q\", -x .txt");
+        assert_eq!(shell_path("C:\\a\\ lead"), "C:\\a\\ lead");
+    }
+
+    #[test]
+    fn items_are_grouped_by_folder() {
+        let g = group_by_parent(&strings(&[
+            "C:\\Docs\\a.txt",
+            "D:\\Music\\song.mp3",
+            "c:\\docs\\B.txt",
+            "C:\\Docs\\a.txt",
+            "C:\\Docs\\Sub",
+            "C:\\Docs\\Sub\\deep.txt",
+            "C:\\",
+            "C:\\top.txt",
+            "\\\\srv\\share\\x.doc",
+            "\\\\srv\\share",
+            "C:\\Docs\\ڕاپۆرت.pdf",
+        ]));
+        let shape: Vec<(Option<&str>, Vec<&str>)> = g
+            .iter()
+            .map(|g| {
+                (
+                    g.folder.as_deref(),
+                    g.items.iter().map(|s| s.as_str()).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                // Same folder in another case: one window, all three selected;
+                // a sub-folder is selected in its parent like a file.
+                (
+                    Some("C:\\Docs"),
+                    vec![
+                        "C:\\Docs\\a.txt",
+                        "c:\\docs\\B.txt",
+                        "C:\\Docs\\Sub",
+                        "C:\\Docs\\ڕاپۆرت.pdf"
+                    ]
+                ),
+                (Some("D:\\Music"), vec!["D:\\Music\\song.mp3"]),
+                (Some("C:\\Docs\\Sub"), vec!["C:\\Docs\\Sub\\deep.txt"]),
+                // A drive root has no folder: shown on its own.
+                (None, vec!["C:\\"]),
+                (Some("C:\\"), vec!["C:\\top.txt"]),
+                (Some("\\\\srv\\share"), vec!["\\\\srv\\share\\x.doc"]),
+                (None, vec!["\\\\srv\\share"]),
+            ]
+        );
+        assert!(group_by_parent(&[]).is_empty());
+        // Trailing backslashes and \\?\ prefixes do not split a folder.
+        let g = group_by_parent(&strings(&["\\\\?\\E:\\x\\1", "E:\\x\\2\\", "E:/x/3"]));
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].folder.as_deref(), Some("E:\\x"));
+        assert_eq!(g[0].items, strings(&["E:\\x\\1", "E:\\x\\2", "E:\\x\\3"]));
+    }
+
+    #[test]
+    fn id_lists_for_unicode_and_long_paths() {
+        ensure_com();
+        let d = temp_dir("pidl");
+        // Kurdish, Arabic, emoji, quotes-and-commas: no command line is built.
+        for name in [
+            "ڕاپۆرت.txt",
+            "تقرير ٢٠٢٦.txt",
+            "photo 😀.jpg",
+            "a, b; -c 'd'.txt",
+        ] {
+            let f = d.join(name);
+            std::fs::write(&f, "x").unwrap();
+            let p = shell_path(&f.to_string_lossy());
+            assert!(pidl_for(&p).is_some(), "no id list for a Unicode name");
+        }
+        // A path longer than MAX_PATH (Rust's std adds \\?\ by itself).
+        let mut deep = d.clone();
+        while deep.to_string_lossy().len() < 300 {
+            deep = deep.join("a-rather-long-folder-name-for-testing");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let f = deep.join("long.txt");
+        std::fs::write(&f, "x").unwrap();
+        let p = shell_path(&f.to_string_lossy());
+        assert!(p.len() > 300);
+        assert!(pidl_for(&p).is_some(), "no id list for a long path");
+        assert!(pidl_for("C:\\findforge-missing\\nothing.txt").is_none());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn missing_files_are_reported() {
         assert!(open("C:\\findforge-missing\\nothing.txt").is_err());
         assert!(reveal("C:\\findforge-missing\\nothing.txt").is_err());
-        assert!(context_menu(0, &[], false).is_ok());
+        assert!(context_menu(0, &[], false, true).is_ok());
+        assert!(reveal_many(&[]).is_err());
     }
 }

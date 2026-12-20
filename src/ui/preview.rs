@@ -789,7 +789,9 @@ impl App {
                     if widgets::ghost_button(ui, &Icon::OPEN.with("Open")).clicked() {
                         self.open_selected();
                     }
-                    if widgets::ghost_button(ui, &Icon::FOLDER_OPEN.with("Open folder")).clicked() {
+                    if widgets::ghost_button(ui, &Icon::FOLDER_OPEN.with("Show in folder"))
+                        .clicked()
+                    {
                         self.reveal_selected();
                     }
                     if widgets::ghost_button(ui, &Icon::COPY.with("Copy path")).clicked() {

@@ -436,13 +436,23 @@ fn parse_unary(
 ) -> Result<Node, String> {
     match &toks[*pos] {
         Tok::Not => {
-            *pos += 1;
+            // A run of `!` is read in one go (not one call per `!`), so a
+            // long run cannot overflow the stack: two cancel out.
+            let mut nots = 0usize;
+            while *pos < toks.len() && toks[*pos] == Tok::Not {
+                nots += 1;
+                *pos += 1;
+            }
             if *pos >= toks.len() || matches!(toks[*pos], Tok::Close | Tok::Or) {
                 // A lone `!` excludes nothing.
                 return Ok(Node::And(Vec::new()));
             }
             let inner = parse_unary(ctx, toks, pos, false, depth + 1)?;
-            Ok(Node::Not(Box::new(inner)))
+            Ok(if nots % 2 == 1 {
+                Node::Not(Box::new(inner))
+            } else {
+                inner
+            })
         }
         Tok::Open => {
             *pos += 1;

@@ -209,6 +209,9 @@ pub struct Settings {
     /// the same way next time.
     pub window_size: Option<[f32; 2]>,
     pub window_maximized: bool,
+    /// The navigation sidebar is pinned open (true) or folded to a thin
+    /// icon strip that slides out on demand (false). Ctrl+Shift+B.
+    pub sidebar_pinned: bool,
 }
 
 /// The smallest and the default window size, in points.
@@ -275,6 +278,7 @@ impl Default for Settings {
             always_admin: false,
             window_size: None,
             window_maximized: false,
+            sidebar_pinned: true,
         }
     }
 }
@@ -499,6 +503,40 @@ mod tests {
         assert!(loaded.show_thumbnails);
         std::fs::write(dir.join("settings.json"), "{{{").unwrap();
         assert_eq!(Settings::load(&dir), Settings::default());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sidebar_pin_round_trips_and_defaults_to_pinned() {
+        let dir =
+            std::env::temp_dir().join(format!("findforge-sidebar-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Pinned by default, also for settings files from before 1.3.1.
+        assert!(Settings::default().sidebar_pinned);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("settings.json"), r#"{"theme":"Light"}"#).unwrap();
+        assert!(Settings::load(&dir).sidebar_pinned);
+        // Unpinned is remembered, and pinning again too.
+        let mut s = Settings {
+            sidebar_pinned: false,
+            ..Default::default()
+        };
+        s.save(&dir).unwrap();
+        let loaded = Settings::load(&dir);
+        assert!(!loaded.sidebar_pinned);
+        assert_eq!(loaded, s);
+        s.sidebar_pinned = true;
+        s.save(&dir).unwrap();
+        assert!(Settings::load(&dir).sidebar_pinned);
+        // A value that is not a boolean keeps the rest of the file.
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"sidebar_pinned":false,"theme":"Light"}"#,
+        )
+        .unwrap();
+        let loaded = Settings::load(&dir);
+        assert!(!loaded.sidebar_pinned);
+        assert_eq!(loaded.theme, ThemeChoice::Light);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

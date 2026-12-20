@@ -779,6 +779,19 @@ impl App {
                         "Show details and a preview of the selected result (Ctrl+P).",
                         |ui| changed |= switch(ui, &mut self.settings.preview),
                     );
+                    setting(
+                        ui,
+                        "Pin the sidebar",
+                        "Keep the navigation sidebar open. Off, it folds to a strip of icons that slides out when you point at it (Ctrl+Shift+B).",
+                        |ui| {
+                            let mut pinned = self.settings.sidebar_pinned;
+                            if switch(ui, &mut pinned) {
+                                self.settings.sidebar_pinned = pinned;
+                                self.rail_flyout = false;
+                                changed = true;
+                            }
+                        },
+                    );
                 });
                 ui.add_space(4.0);
 

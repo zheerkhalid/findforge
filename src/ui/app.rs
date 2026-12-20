@@ -160,6 +160,14 @@ pub(super) struct BookmarkDialog {
     pub filter: Option<String>,
 }
 
+/// Width of the pinned sidebar and of the unpinned strip, in points.
+const RAIL_W: f32 = 208.0;
+const STRIP_W: f32 = 52.0;
+/// Seconds the mouse rests on the strip before the rail slides out, and
+/// seconds away from it before it folds again.
+const RAIL_HOVER_DELAY: f64 = 0.35;
+const RAIL_LEAVE_DELAY: f64 = 0.30;
+
 pub struct App {
     pub(super) demo: bool,
     pub(super) elevated: bool,
@@ -246,6 +254,22 @@ pub struct App {
     shot: Option<Shot>,
     /// For screenshots: what to select once results are in.
     pub(super) pending_demo_select: Option<DemoSelect>,
+    /// The demo's own right-click menu: where (None: by the focused item)
+    /// and the pass it was opened in.
+    pub(super) demo_menu: Option<(Option<egui::Pos2>, u64)>,
+    /// Where the focused item was last drawn.
+    pub(super) cursor_rect: Option<Rect>,
+    /// For screenshots: show the focused item's path tooltip without a mouse.
+    pub(super) force_path_tip: bool,
+    /// Unpinned sidebar: the full rail is slid out over the results.
+    pub(super) rail_flyout: bool,
+    /// Since when the mouse rests on the strip (egui time).
+    rail_hover_since: Option<f64>,
+    /// Since when the mouse is away from the slid-out rail.
+    rail_away_since: Option<f64>,
+    /// No sliding out on hover until the mouse has left the strip (after a
+    /// click on the strip, or after the rail folded away).
+    rail_hold: bool,
     /// For background threads that need to wake the window.
     pub(super) pending_ctx: Option<egui::Context>,
     /// Whether the index was still being built when the search was sent.
@@ -418,6 +442,13 @@ impl App {
                 requested: false,
             }),
             pending_demo_select: None,
+            demo_menu: None,
+            cursor_rect: None,
+            force_path_tip: false,
+            rail_flyout: false,
+            rail_hover_since: None,
+            rail_away_since: None,
+            rail_hold: false,
             pending_ctx: Some(ctx.clone()),
             submitted_busy: false,
             window_seen: (None, false),
@@ -474,6 +505,30 @@ impl App {
                 self.pending_demo_select = Some(DemoSelect::Rows(vec![1]));
             }
             "select" => self.pending_demo_select = Some(DemoSelect::Rows(vec![1, 2, 3, 5])),
+            // 1.3.1: the sidebar, Show in folder, path tooltips.
+            "sidebar-unpinned" => {
+                self.settings.sidebar_pinned = false;
+                self.pending_demo_select = Some(DemoSelect::Rows(vec![2]));
+            }
+            "sidebar-flyout" => {
+                self.settings.sidebar_pinned = false;
+                self.rail_flyout = true;
+                self.pending_demo_select = Some(DemoSelect::Rows(vec![2]));
+            }
+            "context-menu" => {
+                self.pending_demo_select = Some(DemoSelect::Menu(vec![1, 2]));
+            }
+            "path-tooltip" | "path-tooltip-icons" | "path-tooltip-rtl" => {
+                self.force_path_tip = true;
+                if view == "path-tooltip-icons" {
+                    self.settings.view_mode = crate::settings::ViewMode::LargeIcons;
+                    self.settings.icon_size = 96.0;
+                    self.search = "trip\\ | videos\\".into();
+                } else if view == "path-tooltip-rtl" {
+                    self.search = "ڕاپۆرت | گۆرانی | تقرير | بەڵگە".into();
+                }
+                self.pending_demo_select = Some(DemoSelect::Rows(vec![1]));
+            }
             // 1.3: views, thumbnails, sorting, the size limit, search help.
             "large-icons" | "xl-icons" | "medium-icons" | "tiles" | "content" | "list" => {
                 use crate::settings::ViewMode;
@@ -1065,6 +1120,16 @@ impl App {
                     Stroke::new(1.0_f32, p.border),
                 );
                 ui.horizontal_centered(|ui| {
+                    // The sidebar: pinned open or folded to a strip.
+                    let tip = if self.settings.sidebar_pinned {
+                        "Unpin the sidebar (Ctrl+Shift+B)"
+                    } else {
+                        "Pin the sidebar (Ctrl+Shift+B)"
+                    };
+                    if widgets::icon_button(ui, Icon::MENU, tip).clicked() {
+                        self.toggle_sidebar_pin();
+                    }
+                    ui.add_space(2.0);
                     // Brand
                     let (rect, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
                     if let Some(logo) = &self.logo {
@@ -1573,128 +1638,284 @@ impl App {
         }
     }
 
+    /// Pins or unpins the navigation sidebar (Ctrl+Shift+B, the header
+    /// button, the View menu, the pin on the sidebar). Remembered.
+    pub(super) fn toggle_sidebar_pin(&mut self) {
+        self.settings.sidebar_pinned = !self.settings.sidebar_pinned;
+        self.rail_flyout = false;
+        self.rail_hover_since = None;
+        self.rail_away_since = None;
+        self.rail_hold = true;
+        self.save_settings();
+    }
+
+    /// The navigation sidebar: pinned, the full 208-point rail; unpinned, a
+    /// thin strip of icons that slides the full rail out over the results
+    /// on hover (after a short pause) or a click, and folds it away again
+    /// when the mouse leaves.
     fn rail(&mut self, ctx: &egui::Context) {
         let p = pal_ctx(ctx);
-        egui::SidePanel::left("rail")
-            .exact_width(208.0)
+        let pinned = self.settings.sidebar_pinned;
+        let (width, margin) = if pinned {
+            (RAIL_W, Margin::symmetric(10, 14))
+        } else {
+            (STRIP_W, Margin::symmetric(6, 14))
+        };
+        let panel = egui::SidePanel::left("rail")
+            .exact_width(width)
             .resizable(false)
-            .frame(
-                Frame::new()
-                    .fill(p.rail)
-                    .inner_margin(Margin::symmetric(10, 14)),
-            )
+            .frame(Frame::new().fill(p.rail).inner_margin(margin))
             .show(ctx, |ui| {
                 let full = ui.max_rect();
                 ui.painter().vline(
-                    full.right() + 10.0,
+                    full.right() + margin.right as f32,
                     full.y_range().expand(14.0),
                     Stroke::new(1.0_f32, p.border),
                 );
-                ui.spacing_mut().item_spacing.y = 4.0;
-                let items: [(Tab, Icon, &str, Option<usize>); 5] = [
-                    (Tab::Search, Icon::SEARCH, "Search", None),
-                    (
-                        Tab::Bookmarks,
-                        Icon::STAR,
-                        "Bookmarks",
-                        Some(self.settings.bookmarks.len()),
-                    ),
-                    (
-                        Tab::History,
-                        Icon::HISTORY,
-                        "History",
-                        Some(self.settings.history.len()),
-                    ),
-                    (
-                        Tab::Index,
-                        Icon::DATABASE,
-                        "Index",
-                        Some(self.status.volumes.len()),
-                    ),
-                    (Tab::Settings, Icon::SETTINGS, "Settings", None),
-                ];
-                for (tab, icon, label, count) in items {
-                    if tab == Tab::Settings {
-                        ui.add_space(8.0);
-                        widgets::divider(ui);
-                        ui.add_space(8.0);
-                    }
-                    let active = self.tab == tab;
-                    let (rect, resp) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
+                self.rail_contents(ui, !pinned)
+            });
+        let open_now = panel.inner;
+        if pinned {
+            self.rail_flyout = false;
+            return;
+        }
+        let strip = panel.response.rect;
+        let now = ctx.input(|i| i.time);
+        let pointer = ctx.input(|i| i.pointer.hover_pos());
+        let over_strip = pointer.is_some_and(|q| strip.contains(q));
+        if open_now {
+            self.rail_flyout = true;
+        }
+        // Hovering the strip for a moment slides the rail out (not right
+        // after a click on the strip, nor while a menu or dialog is up).
+        if !self.rail_flyout && over_strip && !self.rail_hold && !self.modal_open() {
+            let since = *self.rail_hover_since.get_or_insert(now);
+            if now - since >= RAIL_HOVER_DELAY {
+                self.rail_flyout = true;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(60));
+            }
+        } else if !over_strip {
+            self.rail_hover_since = None;
+            if !self.rail_flyout {
+                self.rail_hold = false;
+            }
+        }
+        let t =
+            ctx.animate_bool_with_time(egui::Id::new("rail-flyout-anim"), self.rail_flyout, 0.14);
+        if t <= 0.0 {
+            return;
+        }
+        let x = strip.left() - (1.0 - t) * RAIL_W;
+        let area = egui::Area::new(egui::Id::new("rail-flyout"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(x, strip.top()))
+            .constrain(false)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let shadow = egui::Shadow {
+                    offset: [6, 0],
+                    blur: 18,
+                    spread: 0,
+                    color: Color32::from_black_alpha(if p.dark { 110 } else { 40 }),
+                };
+                Frame::new()
+                    .fill(p.rail)
+                    .shadow(shadow)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .inner_margin(Margin::symmetric(10, 14))
+                    .show(ui, |ui| {
+                        let inner = vec2(RAIL_W - 22.0, strip.height() - 30.0);
+                        ui.set_min_size(inner);
+                        ui.set_max_size(inner);
+                        self.rail_contents(ui, false)
+                    })
+                    .inner
+            });
+        let flyout = area.response.rect;
+        if area.inner {
+            // A page was picked or the rail was pinned: fold away.
+            self.rail_flyout = false;
+            self.rail_hold = true;
+        }
+        let inside = pointer.is_some_and(|q| flyout.contains(q) || strip.contains(q));
+        let keep = self.taking_screenshot()
+            || ctx.is_context_menu_open()
+            || ctx.memory(|m| m.any_popup_open());
+        if self.rail_flyout && !inside && !keep {
+            let since = *self.rail_away_since.get_or_insert(now);
+            if now - since >= RAIL_LEAVE_DELAY {
+                self.rail_flyout = false;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(60));
+            }
+        } else {
+            self.rail_away_since = None;
+        }
+    }
+
+    /// The pages, the index state and the version. `compact`: icons only
+    /// (the unpinned strip). Returns true when the user picked a page, or
+    /// asked for the full rail (compact) / pinned it (in the fly-out).
+    fn rail_contents(&mut self, ui: &mut Ui, compact: bool) -> bool {
+        let p = pal(ui);
+        let mut done = false;
+        ui.spacing_mut().item_spacing.y = 4.0;
+        let items: [(Tab, Icon, &str, Option<usize>); 5] = [
+            (Tab::Search, Icon::SEARCH, "Search", None),
+            (
+                Tab::Bookmarks,
+                Icon::STAR,
+                "Bookmarks",
+                Some(self.settings.bookmarks.len()),
+            ),
+            (
+                Tab::History,
+                Icon::HISTORY,
+                "History",
+                Some(self.settings.history.len()),
+            ),
+            (
+                Tab::Index,
+                Icon::DATABASE,
+                "Index",
+                Some(self.status.volumes.len()),
+            ),
+            (Tab::Settings, Icon::SETTINGS, "Settings", None),
+        ];
+        for (tab, icon, label, count) in items {
+            if tab == Tab::Settings {
+                ui.add_space(8.0);
+                widgets::divider(ui);
+                ui.add_space(8.0);
+            }
+            let active = self.tab == tab;
+            let (rect, resp) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
+            if active {
+                ui.painter()
+                    .rect_filled(rect, CornerRadius::same(9), p.selected);
+                let bar = Rect::from_min_size(rect.left_center() - vec2(0.0, 9.0), vec2(3.0, 18.0));
+                ui.painter()
+                    .rect_filled(bar, CornerRadius::same(2), p.accent);
+            } else if resp.hovered() {
+                ui.painter()
+                    .rect_filled(rect, CornerRadius::same(9), p.hover);
+            }
+            let fg = if active { p.text } else { p.muted };
+            let icon_at = if compact {
+                rect.center()
+            } else {
+                rect.left_center() + vec2(24.0, 0.0)
+            };
+            ui.painter().text(
+                icon_at,
+                Align2::CENTER_CENTER,
+                if icon.glyph().is_empty() && compact {
+                    &label[..1]
+                } else {
+                    icon.glyph()
+                },
+                regular(16.0),
+                if active { p.accent } else { fg },
+            );
+            if !compact {
+                ui.painter().text(
+                    rect.left_center() + vec2(46.0, -1.0),
+                    Align2::LEFT_CENTER,
+                    label,
                     if active {
-                        ui.painter()
-                            .rect_filled(rect, CornerRadius::same(9), p.selected);
-                        let bar = Rect::from_min_size(
-                            rect.left_center() - vec2(0.0, 9.0),
-                            vec2(3.0, 18.0),
-                        );
-                        ui.painter()
-                            .rect_filled(bar, CornerRadius::same(2), p.accent);
-                    } else if resp.hovered() {
-                        ui.painter()
-                            .rect_filled(rect, CornerRadius::same(9), p.hover);
-                    }
-                    let fg = if active { p.text } else { p.muted };
+                        semibold(14.5)
+                    } else {
+                        regular(14.5)
+                    },
+                    fg,
+                );
+                if let Some(n) = count {
                     ui.painter().text(
-                        rect.left_center() + vec2(24.0, 0.0),
-                        Align2::CENTER_CENTER,
-                        icon.glyph(),
-                        regular(16.0),
-                        if active { p.accent } else { fg },
+                        rect.right_center() - vec2(12.0, 1.0),
+                        Align2::RIGHT_CENTER,
+                        n.to_string(),
+                        regular(12.5),
+                        p.faint,
                     );
-                    ui.painter().text(
-                        rect.left_center() + vec2(46.0, -1.0),
-                        Align2::LEFT_CENTER,
-                        label,
-                        if active {
-                            semibold(14.5)
-                        } else {
-                            regular(14.5)
-                        },
-                        fg,
-                    );
-                    if let Some(n) = count {
-                        ui.painter().text(
-                            rect.right_center() - vec2(12.0, 1.0),
-                            Align2::RIGHT_CENTER,
-                            n.to_string(),
-                            regular(12.5),
-                            p.faint,
-                        );
-                    }
-                    if resp.clicked() {
-                        self.tab = tab;
-                        if tab == Tab::Search {
-                            self.focus_search = true;
-                        }
-                    }
                 }
-                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                    ui.add_space(2.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(12.0);
-                        ui.label(
-                            RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
-                                .size(12.0)
-                                .color(p.faint),
-                        );
-                    });
-                    // Index state at a glance.
-                    ui.add_space(6.0);
-                    let (text, color, spin) = index_summary(&self.status, p.ok, p.warn, p.muted);
-                    ui.horizontal(|ui| {
-                        ui.add_space(12.0);
-                        if spin {
-                            ui.add(egui::Spinner::new().size(12.0).color(p.accent));
-                        } else {
-                            let (dot, _) = ui.allocate_exact_size(vec2(8.0, 16.0), Sense::hover());
-                            ui.painter().circle_filled(dot.center(), 4.0, color);
-                        }
-                        ui.label(RichText::new(text).size(12.0).color(p.muted));
-                    });
+            }
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            if resp.clicked() {
+                self.tab = tab;
+                if tab == Tab::Search {
+                    self.focus_search = true;
+                }
+                if compact {
+                    // A click on the strip goes straight to the page.
+                    self.rail_hold = true;
+                } else {
+                    done = true;
+                }
+            }
+        }
+        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+            ui.add_space(2.0);
+            let pinned = self.settings.sidebar_pinned;
+            let (pin_icon, pin_tip) = if pinned {
+                (
+                    Icon::UNPIN,
+                    "Unpin the sidebar: fold it to a strip of icons (Ctrl+Shift+B)",
+                )
+            } else {
+                (Icon::PIN, "Pin the sidebar open (Ctrl+Shift+B)")
+            };
+            if compact {
+                let (text, color, spin) = index_summary(&self.status, p.ok, p.warn, p.muted);
+                ui.vertical_centered(|ui| {
+                    if widgets::icon_button(ui, pin_icon, pin_tip).clicked() {
+                        self.toggle_sidebar_pin();
+                    }
+                    if widgets::icon_button(ui, Icon::CHEVRON_RIGHT, "Show the sidebar").clicked() {
+                        done = true;
+                    }
+                    ui.add_space(4.0);
+                    if spin {
+                        ui.add(egui::Spinner::new().size(12.0).color(p.accent))
+                            .on_hover_text(text);
+                    } else {
+                        let (dot, r) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 4.0, color);
+                        r.on_hover_text(text);
+                    }
+                });
+                return;
+            }
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.label(
+                    RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                        .size(12.0)
+                        .color(p.faint),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::icon_button(ui, pin_icon, pin_tip).clicked() {
+                        self.toggle_sidebar_pin();
+                        done = true;
+                    }
                 });
             });
+            // Index state at a glance.
+            ui.add_space(2.0);
+            let (text, color, spin) = index_summary(&self.status, p.ok, p.warn, p.muted);
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                if spin {
+                    ui.add(egui::Spinner::new().size(12.0).color(p.accent));
+                } else {
+                    let (dot, _) = ui.allocate_exact_size(vec2(8.0, 16.0), Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 4.0, color);
+                }
+                ui.label(RichText::new(text).size(12.0).color(p.muted));
+            });
+        });
+        done
     }
 
     // ----------------------------------------------------------------------------------
@@ -1709,6 +1930,12 @@ impl App {
                 i.key_pressed(Key::F5),
             )
         });
+        let sidebar = ctx.input(|i| {
+            i.modifiers.command && i.modifiers.shift && !i.modifiers.alt && i.key_pressed(Key::B)
+        });
+        if sidebar && !self.modal_open() {
+            self.toggle_sidebar_pin();
+        }
         if find && !self.modal_open() {
             self.tab = Tab::Search;
             self.focus_search = true;
@@ -1726,7 +1953,12 @@ impl App {
             // Esc first closes the suggestions.
             self.dismiss_assist();
         } else if escape {
-            if self.rename.is_some() {
+            if self.demo_menu.is_some() {
+                self.demo_menu = None;
+            } else if self.rail_flyout {
+                self.rail_flyout = false;
+                self.rail_hold = true;
+            } else if self.rename.is_some() {
                 self.rename = None;
             } else if self.confirm_delete.is_some() {
                 self.confirm_delete = None;
@@ -2128,6 +2360,8 @@ fn demo_settings() -> Settings {
 /// What a demo screenshot wants selected once results are in.
 pub(super) enum DemoSelect {
     Rows(Vec<usize>),
+    /// Select these rows and open the right-click menu by the first.
+    Menu(Vec<usize>),
     Rename(usize),
     Delete(Vec<usize>),
 }
@@ -2186,6 +2420,9 @@ impl eframe::App for App {
             }
         }
 
+        if self.tab == Tab::Search {
+            self.demo_menu_ui(ctx);
+        }
         self.dialogs(ctx);
         self.about_dialog(ctx);
         self.toasts_ui(ctx);

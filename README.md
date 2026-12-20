@@ -77,7 +77,8 @@ FindForge indexes the names of every file and folder on your drives, keeps the i
 <td valign="top">
 
 ### 🧰 Act on results
-- Open, open with, open containing folder, copy name or path
+- Open, open with, **Show in folder** (Explorer opens with the files selected), copy name or path
+- Hover a result for its full path, size and date
 - Drag results into other programs; right-click for the Explorer menu
 - Rename and delete (to the Recycle Bin)
 - Multi-select, keyboard-first
@@ -93,6 +94,7 @@ FindForge indexes the names of every file and folder on your drives, keeps the i
 - Optional start with Windows
 - Command line: `FindForge.exe -s "query"` prints results
 - Dark and light themes; the window opens the size you left it
+- A sidebar you can pin open or fold to a strip of icons (Ctrl+Shift+B)
 
 </td>
 </tr>
@@ -175,6 +177,23 @@ FindForge reads the same star ratings File Explorer shows and writes: the Window
 - **Set a rating.** Right-click › **Rating** › 0 to 5 stars, on one file or many (also in the **⋯** menu). FindForge says so when a file cannot store a rating, is read-only or is open in another program.
 - **Keep ratings in the index.** In Settings › Ratings, choose folders whose ratings are read ahead of time, slowly and at low priority (pausable), so rating searches there are instant. Empty by default.
 
+## 🧭 Sidebar, Show in folder and full paths
+
+- **Pin or unpin the sidebar.** The pin at the bottom of the sidebar, the ☰ button at the top left, View › Unpin the sidebar, Settings › Appearance, or **Ctrl+Shift+B**. Unpinned, the sidebar folds to a thin strip of icons and the results get the room; point at the strip for a moment (or click ›) and the full sidebar slides out over the results, then folds away when the mouse leaves (Esc closes it too). Pinned is the default, and the choice is remembered.
+- **Show in folder.** Right-click a result › **Show in folder** (at the top of the Explorer menu), the ⋯ menu, the preview pane, **Ctrl+Shift+E** or Ctrl+Enter: File Explorer opens at the folder with the file selected. With several results selected, all the ones in the same folder are selected in one window (one window per folder, up to eight); a folder opens its parent with it selected. It goes through the Windows shell (`SHOpenFolderAndSelectItems`), not an `explorer /select,` command line, so names with quotes, commas or leading dashes, Unicode names and long paths all work.
+- **Full path on hover.** Point at a result in any view: the tooltip shows the name, the full path below it (wrapped at the backslashes; cut in the middle only when extremely long), and the size and date modified. Kurdish, Arabic and Hebrew folder names are drawn joined and in path order.
+
+<table>
+<tr>
+<td width="50%" align="center"><b>Sidebar unpinned: a strip of icons</b><br><img src="docs/screenshots/sidebar-unpinned.png" alt="The sidebar folded to a strip of icons" /></td>
+<td width="50%" align="center"><b>…that slides out when you point at it</b><br><img src="docs/screenshots/sidebar-flyout.png" alt="The full sidebar slid out over the results" /></td>
+</tr>
+<tr>
+<td width="50%" align="center"><b>Show in folder (the demo's own menu)</b><br><img src="docs/screenshots/context-menu.png" alt="The actions menu with Show in folder" /></td>
+<td width="50%" align="center"><b>The full path on hover</b><br><img src="docs/screenshots/path-tooltip.png" alt="Tooltip with the name, the full path, size and date" /></td>
+</tr>
+</table>
+
 ## 🖼️ Screenshots
 
 <table>
@@ -209,7 +228,7 @@ Get it from the [**latest release**](https://github.com/zheerkhalid/findforge/re
 |---|---|
 | `FindForge-Setup.exe` | Installer with shortcuts and an uninstaller |
 | `FindForge-x.y.z-portable-x64.zip` | Portable: unzip and run |
-| `FindForge.exe` | The bare 6.2 MB EXE |
+| `FindForge.exe` | The bare 7.1 MB EXE |
 
 FindForge works without administrator rights. **Restart as administrator** (or the "always run as administrator" setting) switches to the fastest indexing method and includes folders your account cannot open.
 

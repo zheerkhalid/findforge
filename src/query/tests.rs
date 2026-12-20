@@ -724,6 +724,12 @@ fn odd_input_never_panics() {
     assert!(parse(&"a ".repeat(20_000), None, &o, NOW).is_err());
     assert!(parse(&"<".repeat(200), None, &o, NOW).is_err());
     assert!(parse(&"!".repeat(5000), None, &o, NOW).is_ok());
+    // Long runs of `!` are read without deep recursion; pairs cancel out.
+    let find = |q: &str| search(&idx, &parse(q, None, &o, NOW).unwrap(), &cancel);
+    assert_eq!(find(&format!("{}a", "!".repeat(5000))), find("a"));
+    assert_eq!(find(&format!("{}a", "!".repeat(5001))), find("!a"));
+    assert_eq!(find("!!!a"), find("!a"));
+    assert_ne!(find("!a"), find("a"));
 }
 
 #[test]

@@ -5,6 +5,7 @@ mod dialogs;
 mod icons;
 pub mod layout;
 mod pages;
+mod pathtip;
 mod preview;
 mod results;
 mod theme;

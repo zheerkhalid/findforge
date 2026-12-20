@@ -302,6 +302,9 @@ impl Icon {
     pub const KEYBOARD: Icon = Icon("\u{E765}");
     pub const MORE: Icon = Icon("\u{E712}");
     pub const PIN: Icon = Icon("\u{E718}");
+    pub const UNPIN: Icon = Icon("\u{E77A}");
+    /// The "hamburger" (Segoe MDL2 GlobalNavButton).
+    pub const MENU: Icon = Icon("\u{E700}");
     pub const BOLT: Icon = Icon("\u{E945}");
     pub const OPEN: Icon = Icon("\u{E8E5}");
     pub const SAVE: Icon = Icon("\u{E74E}");

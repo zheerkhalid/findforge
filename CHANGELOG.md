@@ -3,6 +3,23 @@
 All notable changes to FindForge are listed here, newest first.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [1.3.1] - 2026-12-20
+
+### Added
+
+- **The sidebar can be unpinned.** It stays pinned open by default. Unpin it with the pin at the bottom of the sidebar, the ☰ button at the top left, View › Unpin the sidebar, Settings › Appearance › Pin the sidebar, or **Ctrl+Shift+B**: it folds to a 52-point strip of icons and the results use the room. Clicking an icon on the strip goes straight to that page; resting the mouse on the strip (or clicking ›) slides the full sidebar out over the results, and it folds away again when the mouse leaves, a page is picked or Esc is pressed. The choice is remembered. Works in the dark and light themes.
+- **Show in folder**: right-click a result › **Show in folder** (a new item at the top of the Explorer menu), the ⋯ menu, the preview pane, **Ctrl+Shift+E** or Ctrl+Enter opens File Explorer at the folder with the item selected. Several selected items in one folder are all selected in one Explorer window; items in different folders open one window per folder (up to eight, with a note about the rest); a folder is shown selected in its parent, a drive in This PC. It uses the Windows shell (`SHOpenFolderAndSelectItems` with `ILCreateFromPathW`, then `SHParseDisplayName`, then the short form of very long paths), never an `explorer /select,` command line, so odd names (quotes, commas, leading dashes), Unicode names and long paths are safe. The demo never opens Explorer: it says what would be shown. In the demo, the right-click menu is FindForge's own list of actions (with Show in folder) since the files are invented.
+- **The full path on hover**, in every view (Details, List, Tiles, Content and the icon views): the name on the first line, the full path below it, wrapped at the backslashes (cut in the middle only beyond 640 characters), and the size (or “Folder”) and date modified. Right-to-left folder and file names are drawn by Windows, joined, and kept in path order. The tooltip is only drawn; its text is not logged or copied anywhere.
+
+### Fixed
+
+- A search made of thousands of `!` in a row could overflow the stack and close FindForge; a run of `!` is now read in one go (two cancel out).
+
+### Changed
+
+- “Open containing folder” is now called **Show in folder**, with Ctrl+Shift+E (Ctrl+Enter still works). Ctrl+B still adds a bookmark.
+- Dependencies updated.
+
 ## [1.3.0] - 2026-12-20
 
 ### Added
