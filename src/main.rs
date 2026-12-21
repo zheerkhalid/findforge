@@ -9,6 +9,11 @@ const USAGE: &str = "FindForge
   FindForge.exe                      open the program
   FindForge.exe \"text\"               open the program with a search typed in
   FindForge.exe --tray               start hidden in the notification area
+  FindForge.exe --popup [--in <folder>]
+                                     open the quick search popup (in a running FindForge,
+                                     or start one); --in searches only in that folder
+  FindForge.exe --remove-integration remove everything FindForge added to Windows for this
+                                     user (startup entry, Explorer menu item, launcher shortcut)
   FindForge.exe -s \"query\" [options] search from the command line and print full paths
         -n, --limit <count>          print at most this many results
         --sort name|path|size|modified|created|type   [--desc]
@@ -36,6 +41,7 @@ fn main() -> eframe::Result<()> {
             .cloned()
     };
     let console = has("--help")
+        || has("--remove-integration")
         || has("-h")
         || has("/?")
         || has("--selftest")
@@ -49,6 +55,13 @@ fn main() -> eframe::Result<()> {
     if has("--help") || has("-h") || has("/?") {
         println!("{USAGE}");
         return Ok(());
+    }
+    if has("--remove-integration") {
+        let errors = findforge::integration::remove_all();
+        for e in &errors {
+            println!("{e}");
+        }
+        std::process::exit(i32::from(!errors.is_empty()));
     }
     if has("--selftest") {
         match findforge::selftest::run() {
@@ -81,6 +94,7 @@ fn main() -> eframe::Result<()> {
 
     // The real program (not a demo or a screenshot) runs once per user.
     let real = !has("--demo") && value("--screenshot").is_none();
+    let popup = findforge::integration::launcher::from_args(&args);
     let mut _running = None;
     if real {
         let settings = findforge::settings::Settings::load(&findforge::sys::app_dir());
@@ -103,15 +117,16 @@ fn main() -> eframe::Result<()> {
             }
         }
         let wait = has("--restarted").then(|| std::time::Duration::from_secs(8));
-        match findforge::desktop::single_instance(wait) {
+        match findforge::desktop::single_instance(wait, popup.as_ref()) {
             Some(guard) => _running = Some(guard),
-            // Another copy is running and has been asked to show itself.
+            // Another copy is running and has been asked to show itself (or
+            // its popup).
             None => return Ok(()),
         }
     }
 
-    let known_flags = ["--demo", "--light", "--tray", "--restarted"];
-    let known_values = ["--screenshot", "--view"];
+    let known_flags = ["--demo", "--light", "--tray", "--restarted", "--popup"];
+    let known_values = ["--screenshot", "--view", "--in"];
     let mut initial_query = None;
     let mut i = 0;
     while i < args.len() {
@@ -128,7 +143,8 @@ fn main() -> eframe::Result<()> {
         screenshot: value("--screenshot").map(PathBuf::from),
         view: value("--view").or_else(|| std::env::var("FINDFORGE_VIEW").ok()),
         light: has("--light"),
-        start_hidden: has("--tray"),
+        start_hidden: has("--tray") || (real && popup.is_some()),
+        popup: if real { popup } else { None },
         initial_query,
     };
     ui::run(options, window_icon())

@@ -58,11 +58,20 @@ Filename: "{app}\FindForge.exe"; Description: "{cm:LaunchProgram,FindForge}"; Fl
 
 [UninstallRun]
 Filename: "{cmd}"; Parameters: "/C taskkill /IM FindForge.exe /F"; Flags: runhidden; RunOnceId: "KillFindForge"
+; Removes what the optional Windows integration added for this user (startup entry,
+; Explorer menu item, Start menu launcher shortcut). The entries below do the same.
+Filename: "{app}\FindForge.exe"; Parameters: "--remove-integration"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveIntegration"
 
 [Registry]
 ; Removes the optional "start with Windows" entry on uninstall (the program itself adds it from Settings).
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "FindForge"; Flags: dontcreatekey uninsdeletevalue
+; Removes the optional "Search with FindForge" item of Explorer's menus (added from Settings).
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\FindForge.Search"; Flags: dontcreatekey uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\FindForge.Search"; Flags: dontcreatekey uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Drive\shell\FindForge.Search"; Flags: dontcreatekey uninsdeletekey
 
 [UninstallDelete]
+; The optional "FindForge Quick Search" launcher shortcut (added from Settings).
+Type: files; Name: "{userprograms}\FindForge Quick Search.lnk"
 ; The saved index and settings.
 Type: filesandordirs; Name: "{localappdata}\FindForge"

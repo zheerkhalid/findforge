@@ -13,7 +13,7 @@ FindForge indexes the names of every file and folder on your drives, keeps the i
   <img alt="Platform" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=for-the-badge&logo=windows11&logoColor=white" />
   <img alt="Rust" src="https://img.shields.io/badge/Rust-stable-B7410E?style=for-the-badge&logo=rust&logoColor=white" />
   <img alt="License" src="https://img.shields.io/badge/License-MIT-F5A623?style=for-the-badge" />
-  <img alt="EXE size" src="https://img.shields.io/badge/EXE-6.2%20MB-F26B1D?style=for-the-badge" />
+  <img alt="EXE size" src="https://img.shields.io/badge/EXE-7.2%20MB-F26B1D?style=for-the-badge" />
 </p>
 
 <p>
@@ -21,11 +21,12 @@ FindForge indexes the names of every file and folder on your drives, keeps the i
   <img alt="Query language" src="https://img.shields.io/badge/query%20language-filters%20%2B%20regex-F26B1D?style=flat-square" />
   <img alt="Setup and portable" src="https://img.shields.io/badge/setup%20%2B%20portable-no%20runtimes-10C98F?style=flat-square" />
   <img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-10C98F?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-121%20passing-10C98F?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-215%20passing-10C98F?style=flat-square" />
   <img alt="Made by Zheer Khalid" src="https://img.shields.io/badge/made%20by-Zheer%20Khalid-FF5A4E?style=flat-square" />
 </p>
 
 [**Features**](#-features) ·
+[**Quick search popup**](#-quick-search-popup-and-windows-integration) ·
 [**Search syntax**](#-search-syntax) ·
 [**Screenshots**](#%EF%B8%8F-screenshots) ·
 [**Download**](#-download) ·
@@ -89,6 +90,7 @@ FindForge indexes the names of every file and folder on your drives, keeps the i
 <td valign="top">
 
 ### 🖥️ Always at hand
+- **Quick search popup** next to the taskbar, from a hotkey, a taskbar button or Explorer's folder menu (all optional, off by default)
 - Global hotkey to bring the window up
 - Tray icon; closing hides to the tray
 - Optional start with Windows
@@ -97,6 +99,35 @@ FindForge indexes the names of every file and folder on your drives, keeps the i
 - A sidebar you can pin open or fold to a strip of icons (Ctrl+Shift+B)
 
 </td>
+</tr>
+</table>
+
+## 🪟 Quick search popup and Windows integration
+
+New in 1.4.0. **Everything here is off until you turn it on** in **Settings › Windows integration**, where each switch says what it does and what it changes on the PC. All of it is for your Windows account only (no administrator rights), and **Remove all integration**, the uninstaller or `FindForge.exe --remove-integration` take it out again.
+
+| | What it does | What it changes on the PC |
+|---|---|---|
+| ⌨️ **Quick search popup** | A small search window next to the taskbar of the screen the mouse is on (any taskbar side, any DPI), opened from anywhere with a key combination (suggested **Ctrl+Alt+Space**; record your own; clashes with Windows shortcuts, AltGr typing and FindForge's other hotkey are pointed out). Tabs: All, Files, Folders, Documents, Pictures, Videos, Audio, Programs (Ctrl+Tab, Ctrl+1…8). **Enter** opens, **Ctrl+Enter** / **Ctrl+Shift+E** shows in folder, right-click gives the Explorer menu, **Esc** or a click elsewhere closes it. Resizable; the size is remembered. | Nothing stored. The key combination is reserved only while FindForge runs. |
+| 📌 **Taskbar button** | “FindForge Quick Search” in your Start menu; right-click it in Start › **Pin to taskbar**. FindForge never pins anything itself. | Creates `%APPDATA%\Microsoft\Windows\Start Menu\Programs\FindForge Quick Search.lnk` (`FindForge.exe --popup`). |
+| 📁 **“Search with FindForge” in Explorer** | Right-click a folder, a drive or the empty space in a folder window: the popup searches only that folder. On Windows 11 under “Show more options”. | `HKCU\Software\Classes\Directory\shell\FindForge.Search`, `…\Directory\Background\shell\FindForge.Search`, `…\Drive\shell\FindForge.Search`. |
+| 🔍 **Search the open folder** | With File Explorer in front, the popup's key searches the folder that window shows. | Nothing. |
+| 🧪 **Instead of Windows search** (experimental) | Win+S, or Start and typing: Windows search closes and the popup opens with what you typed. Shortcuts with Ctrl, Alt or Win are left alone. | Nothing stored. Only while Start or Windows search is open does FindForge read the keyboard (a low-level keyboard hook in its own process), and the typed keys are handed over, never kept. |
+| 🚀 **Start with Windows (in the tray)** | Ready the moment you sign in; the popup then appears at once. | The value `FindForge` in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. |
+
+The popup is fast because it is not a new window: when FindForge runs in the tray, its own (hidden) window is given the popup's shape and place and then shown, and it searches on a search thread of its own, so the main window's results stay as they were. A one-time note on first start points to these options; nothing is turned on by it.
+
+> [!NOTE]
+> **Not tested yet on a real desktop:** the global hotkey popping the popup up, placement on real taskbars and monitors (the placement arithmetic is unit-tested for every taskbar side, auto-hide, negative coordinates and 100–300 % DPI), the real Explorer menu item and taskbar pin, reading the folder of an Explorer window, and the take-over of Windows search. The registry entries were tested in a throwaway test key, the shortcut in a temporary folder; nothing was registered on the PC it was built on.
+
+<table>
+<tr>
+<td width="50%" align="center"><b>Quick search popup</b><br><img src="docs/screenshots/quick-popup.png" alt="The quick search popup with results" /></td>
+<td width="50%" align="center"><b>…searching one folder, Documents tab (light)</b><br><img src="docs/screenshots/quick-popup-scoped-light.png" alt="The popup searching one folder" /></td>
+</tr>
+<tr>
+<td width="50%" align="center"><b>Settings › Windows integration (all off)</b><br><img src="docs/screenshots/integration.png" alt="The Windows integration settings page" /></td>
+<td width="50%" align="center"><b>…what each option changes (light)</b><br><img src="docs/screenshots/integration-more-light.png" alt="Explorer menu and Windows search options" /></td>
 </tr>
 </table>
 
@@ -228,7 +259,7 @@ Get it from the [**latest release**](https://github.com/zheerkhalid/findforge/re
 |---|---|
 | `FindForge-Setup.exe` | Installer with shortcuts and an uninstaller |
 | `FindForge-x.y.z-portable-x64.zip` | Portable: unzip and run |
-| `FindForge.exe` | The bare 7.1 MB EXE |
+| `FindForge.exe` | The bare 7.2 MB EXE |
 
 FindForge works without administrator rights. **Restart as administrator** (or the "always run as administrator" setting) switches to the fastest indexing method and includes folders your account cannot open.
 

@@ -326,6 +326,9 @@ pub struct Engine {
     shared: Arc<Shared>,
     tx: Mutex<Option<Sender<Msg>>>,
     search: Arc<SearchSlot>,
+    /// A second, independent search for the quick search popup, so it
+    /// never disturbs the main window's results.
+    quick: Arc<SearchSlot>,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -724,25 +727,33 @@ impl Engine {
         });
         let index = Arc::new(RwLock::new(index));
         ratings.start_threads(index.clone());
-        let search = Arc::new(SearchSlot {
-            state: Mutex::new(SearchState::default()),
-            wake: Condvar::new(),
-            cancel: AtomicBool::new(false),
-            rating_stop: AtomicBool::new(false),
-        });
-        let handle = {
-            let (index, search, shared) = (index.clone(), search.clone(), shared.clone());
+        let slot = || {
+            Arc::new(SearchSlot {
+                state: Mutex::new(SearchState::default()),
+                wake: Condvar::new(),
+                cancel: AtomicBool::new(false),
+                rating_stop: AtomicBool::new(false),
+            })
+        };
+        let (search, quick) = (slot(), slot());
+        let spawn = |name: &str, slot: &Arc<SearchSlot>| {
+            let (index, slot, shared) = (index.clone(), slot.clone(), shared.clone());
             std::thread::Builder::new()
-                .name("findforge-search".into())
-                .spawn(move || search_thread(index, search, shared))
+                .name(name.into())
+                .spawn(move || search_thread(index, slot, shared))
                 .expect("spawn search thread")
         };
+        let handles = vec![
+            spawn("findforge-search", &search),
+            spawn("findforge-quick", &quick),
+        ];
         Engine {
             index,
             shared,
             tx: Mutex::new(None),
             search,
-            threads: Mutex::new(vec![handle]),
+            quick,
+            threads: Mutex::new(handles),
         }
     }
 
@@ -766,11 +777,25 @@ impl Engine {
 
     /// Queues a search; an unfinished earlier one is abandoned.
     pub fn submit(&self, request: SearchRequest) {
-        let mut st = self.search.state.lock().unwrap();
+        Self::submit_to(&self.search, request);
+    }
+
+    /// Queues a search of the quick search popup (its own slot and thread).
+    pub fn submit_quick(&self, request: SearchRequest) {
+        Self::submit_to(&self.quick, request);
+    }
+
+    /// Takes the newest finished results of the popup's search.
+    pub fn poll_quick(&self) -> Option<SearchResults> {
+        self.quick.state.lock().unwrap().results.take()
+    }
+
+    fn submit_to(slot: &SearchSlot, request: SearchRequest) {
+        let mut st = slot.state.lock().unwrap();
         st.request = Some(request);
-        self.search.cancel.store(true, Ordering::SeqCst);
+        slot.cancel.store(true, Ordering::SeqCst);
         drop(st);
-        self.search.wake.notify_one();
+        slot.wake.notify_one();
     }
 
     /// Starts (or stops) collecting the paths that live updates change.
@@ -870,12 +895,14 @@ impl Engine {
                 let _ = done_rx.recv_timeout(Duration::from_secs(20));
             }
         }
-        {
-            let mut st = self.search.state.lock().unwrap();
-            st.stop = true;
-            self.search.cancel.store(true, Ordering::SeqCst);
+        for slot in [&self.search, &self.quick] {
+            {
+                let mut st = slot.state.lock().unwrap();
+                st.stop = true;
+                slot.cancel.store(true, Ordering::SeqCst);
+            }
+            slot.wake.notify_all();
         }
-        self.search.wake.notify_all();
         let handles: Vec<JoinHandle<()>> = self.threads.lock().unwrap().drain(..).collect();
         for h in handles {
             let _ = h.join();

@@ -8,6 +8,7 @@ pub mod desktop;
 pub mod engine;
 pub mod export;
 pub mod index;
+pub mod integration;
 pub mod ntfs;
 pub mod query;
 pub mod rating;

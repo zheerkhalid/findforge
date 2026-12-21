@@ -3,7 +3,6 @@
 use super::app::{App, BookmarkDialog, Tab};
 use super::theme::{self, pal, regular, semibold, Icon, Palette};
 use super::widgets;
-use crate::desktop;
 use crate::engine::{VolState, VolStatus};
 use crate::index::VolumeKind;
 use crate::settings::ThemeChoice;
@@ -14,7 +13,7 @@ use eframe::egui::{
 };
 
 /// A settings row: title and explanation on the left, a control on the right.
-fn setting(ui: &mut Ui, title: &str, description: &str, control: impl FnOnce(&mut Ui)) {
+pub(super) fn setting(ui: &mut Ui, title: &str, description: &str, control: impl FnOnce(&mut Ui)) {
     let p = pal(ui);
     ui.allocate_ui_with_layout(
         vec2(ui.available_width(), 46.0),
@@ -36,7 +35,7 @@ fn setting(ui: &mut Ui, title: &str, description: &str, control: impl FnOnce(&mu
     );
 }
 
-fn switch(ui: &mut Ui, value: &mut bool) -> bool {
+pub(super) fn switch(ui: &mut Ui, value: &mut bool) -> bool {
     if widgets::toggle(ui, *value, true).clicked() {
         *value = !*value;
         true
@@ -45,7 +44,12 @@ fn switch(ui: &mut Ui, value: &mut bool) -> bool {
     }
 }
 
-fn small_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> egui::Response {
+pub(super) fn small_field(
+    ui: &mut Ui,
+    text: &mut String,
+    hint: &str,
+    width: f32,
+) -> egui::Response {
     let p = pal(ui);
     Frame::new()
         .fill(p.bg)
@@ -744,12 +748,16 @@ impl App {
             ui,
             "Settings",
             "Changes are saved as you make them.",
-            |_| {},
+            |ui| self.settings_page_switch(ui),
         );
+        if self.settings_page == super::app::SettingsPage::Integration {
+            self.integration_ui(ui);
+            return;
+        }
         let mut changed = false;
         let mut reindex = false;
         let mut ratings_changed = false;
-        let mut desktop_changed = false;
+        let desktop_changed = false;
         let ctx = ui.ctx().clone();
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -1040,96 +1048,19 @@ impl App {
                 });
                 ui.add_space(4.0);
 
-                // ---- Desktop ----
+                // ---- Windows integration (its own page) ----
                 widgets::card(ui, |ui| {
                     widgets::section(ui, "Windows integration");
                     setting(
                         ui,
-                        "Global hotkey",
-                        "Bring FindForge to the front from anywhere; press again to put it away.",
+                        "Quick search popup, Explorer menu, taskbar button, tray, startup",
+                        "All off until you turn them on, each with what it changes on this PC.",
                         |ui| {
-                            if switch(ui, &mut self.settings.hotkey_enabled) {
-                                desktop_changed = true;
-                            }
-                            let valid = desktop::parse_hotkey(&self.hotkey_text).is_some();
-                            let resp = small_field(ui, &mut self.hotkey_text, "Ctrl+Alt+F", 120.0);
-                            if resp.changed() && valid {
-                                self.settings.hotkey = self.hotkey_text.trim().to_string();
-                                desktop_changed = true;
-                            }
-                            if !valid {
-                                ui.label(RichText::new("Not a hotkey").size(12.5).color(p.danger))
-                                    .on_hover_text(
-                                        "Use Ctrl, Alt or Win (optionally Shift) plus a letter, digit, Space or F1 to F24, for example Ctrl+Alt+F.",
-                                    );
+                            if widgets::ghost_button(ui, "Open Windows integration").clicked() {
+                                self.settings_page = super::app::SettingsPage::Integration;
                             }
                         },
                     );
-                    setting(
-                        ui,
-                        "Tray icon",
-                        "Show FindForge in the notification area.",
-                        |ui| {
-                            if switch(ui, &mut self.settings.tray_icon) {
-                                desktop_changed = true;
-                            }
-                        },
-                    );
-                    setting(
-                        ui,
-                        "Keep running when the window is closed",
-                        "The close button hides the window; the index stays live. Needs the tray icon.",
-                        |ui| {
-                            let enabled = self.settings.tray_icon;
-                            let mut v = self.settings.close_to_tray && enabled;
-                            if widgets::toggle(ui, v, enabled).clicked() {
-                                v = !v;
-                                self.settings.close_to_tray = v;
-                                changed = true;
-                            }
-                        },
-                    );
-                    setting(
-                        ui,
-                        "Start with Windows",
-                        "Start hidden in the tray when you sign in.",
-                        |ui| {
-                            let mut v = self.autostart;
-                            if switch(ui, &mut v) {
-                                if self.demo {
-                                    self.autostart = v;
-                                } else {
-                                    match desktop::set_autostart(v) {
-                                        Ok(()) => {
-                                            self.autostart = v;
-                                            if v && !self.settings.tray_icon {
-                                                self.settings.tray_icon = true;
-                                                desktop_changed = true;
-                                            }
-                                        }
-                                        Err(e) => self.toast(e, true),
-                                    }
-                                }
-                            }
-                        },
-                    );
-                    setting(
-                        ui,
-                        "Always run as administrator",
-                        "Ask for administrator rights at every start, for the fastest indexing of NTFS drives.",
-                        |ui| changed |= switch(ui, &mut self.settings.always_admin),
-                    );
-                    ui.add_space(2.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(Icon::INFO.glyph()).color(p.info));
-                        ui.label(
-                            RichText::new(
-                                "An always-on background service that would make administrator rights unnecessary is not part of this version.",
-                            )
-                            .size(12.5)
-                            .color(p.muted),
-                        );
-                    });
                 });
                 ui.add_space(12.0);
             });

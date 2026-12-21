@@ -204,6 +204,21 @@ pub struct Settings {
     /// Ask for administrator rights at every start (fast MFT indexing).
     pub always_admin: bool,
 
+    // ---- Quick search popup and Windows integration (all off by default) -----------------
+    /// The quick search popup opens with `quick_hotkey`.
+    pub quick_enabled: bool,
+    /// Hotkey of the quick search popup, e.g. `Ctrl+Alt+Space`.
+    pub quick_hotkey: String,
+    /// Size of the popup in points, as the user left it.
+    pub quick_size: Option<[f32; 2]>,
+    /// With File Explorer in front, the popup searches the folder it shows.
+    pub quick_explorer_scope: bool,
+    /// Typing in Windows search (Win+S, or Start then typing) opens the
+    /// popup instead (experimental).
+    pub quick_replace_search: bool,
+    /// The one-time offer of the Windows integration was answered.
+    pub integration_offer_done: bool,
+
     // ---- Window ---------------------------------------------------------------------------
     /// Size of the window when it was last closed (in points), so it opens
     /// the same way next time.
@@ -276,6 +291,12 @@ impl Default for Settings {
             tray_icon: false,
             close_to_tray: false,
             always_admin: false,
+            quick_enabled: false,
+            quick_hotkey: crate::integration::hotkeys::DEFAULT_QUICK_HOTKEY.into(),
+            quick_size: None,
+            quick_explorer_scope: false,
+            quick_replace_search: false,
+            integration_offer_done: false,
             window_size: None,
             window_maximized: false,
             sidebar_pinned: true,
@@ -341,6 +362,9 @@ impl Settings {
             }
         }
         self.rescan_minutes = self.rescan_minutes.clamp(1, 24 * 60);
+        self.quick_size = self
+            .quick_size
+            .map(crate::integration::placement::clamp_popup_size);
         self.icon_size = if self.icon_size.is_finite() {
             self.icon_size.clamp(ICON_SIZE_MIN, ICON_SIZE_MAX)
         } else {

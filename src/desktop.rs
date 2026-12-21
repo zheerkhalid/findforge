@@ -1,30 +1,37 @@
-//! Desktop integration: the global hotkey, the tray icon, "start with
-//! Windows" and the single-instance handshake. A small hidden window on its
-//! own thread receives the messages, so they arrive even while the main
-//! window is hidden.
+//! Desktop integration: the global hotkeys, the tray icon, "start with
+//! Windows", the single-instance handshake, the quick search popup's
+//! triggers (hotkey, launcher, Explorer's menu) and the optional take-over
+//! of Windows search. A small hidden window on its own thread receives the
+//! messages, so they arrive even while the main window is hidden.
 
-use crate::sys::wide;
+use crate::integration::intercept::{self, Action, Front, Interceptor};
+use crate::integration::launcher::{self, PopupRequest};
+use crate::integration::{popup_win, registry};
 use std::sync::mpsc::Sender;
 use std::sync::Mutex;
-use windows::core::{w, PCWSTR};
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
     POINT, WPARAM,
 };
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
-    MOD_SHIFT, MOD_WIN,
+    GetAsyncKeyState, RegisterHotKey, SendInput, UnregisterHotKey, HOT_KEY_MODIFIERS, INPUT,
+    INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, MOD_NOREPEAT,
+    VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
+
+pub use crate::integration::hotkeys::{parse_hotkey, Hotkey};
 
 fn hwnd(raw: isize) -> HWND {
     HWND(raw as *mut std::ffi::c_void)
@@ -35,14 +42,25 @@ fn hwnd(raw: isize) -> HWND {
 // --------------------------------------------------------------------------------------
 
 /// Shows the window (if hidden or minimised) and brings it to the front.
+/// If it is the quick search popup right now, it turns back into the main
+/// window first.
 pub fn show_and_focus(raw: isize) {
     if raw == 0 {
+        return;
+    }
+    if popup_win::is_active() {
+        popup_win::leave(raw, true);
         return;
     }
     // SAFETY: a window handle of this process; stale handles just fail.
     unsafe {
         if !IsWindowVisible(hwnd(raw)).as_bool() {
-            let _ = ShowWindow(hwnd(raw), SW_SHOW);
+            let cmd = if popup_win::take_maximize_on_show() {
+                SW_SHOWMAXIMIZED
+            } else {
+                SW_SHOW
+            };
+            let _ = ShowWindow(hwnd(raw), cmd);
         }
         if IsIconic(hwnd(raw)).as_bool() {
             let _ = ShowWindow(hwnd(raw), SW_RESTORE);
@@ -74,57 +92,51 @@ pub fn is_foreground(raw: isize) -> bool {
 }
 
 // --------------------------------------------------------------------------------------
-// Hotkey text
+// The quick search popup
 // --------------------------------------------------------------------------------------
 
-/// A parsed hotkey: modifier flags and a virtual-key code.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Hotkey {
-    pub modifiers: u32,
-    pub vk: u32,
+/// Size of the popup in points, as last left by the user.
+static POPUP_SIZE: Mutex<[f32; 2]> = Mutex::new(crate::integration::placement::DEFAULT_POPUP);
+
+/// Tells the popup triggers what size to open it at.
+pub fn set_popup_size(size: [f32; 2]) {
+    if let Ok(mut g) = POPUP_SIZE.lock() {
+        *g = crate::integration::placement::clamp_popup_size(size);
+    }
 }
 
-/// Parses text such as `Ctrl+Alt+F`, `Win+Shift+S` or `Ctrl+F9`. At least one
-/// of Ctrl / Alt / Win is required so a plain letter can never be captured.
-pub fn parse_hotkey(text: &str) -> Option<Hotkey> {
-    let mut modifiers = 0u32;
-    let mut vk = None;
-    for part in text.split('+') {
-        let p = part.trim().to_uppercase();
-        match p.as_str() {
-            "CTRL" | "CONTROL" => modifiers |= MOD_CONTROL.0,
-            "ALT" => modifiers |= MOD_ALT.0,
-            "SHIFT" => modifiers |= MOD_SHIFT.0,
-            "WIN" | "WINDOWS" => modifiers |= MOD_WIN.0,
-            "SPACE" if vk.is_none() => vk = Some(0x20),
-            key => {
-                if vk.is_some() {
-                    return None;
-                }
-                let bytes = key.as_bytes();
-                vk = Some(if bytes.len() == 1 && bytes[0].is_ascii_alphanumeric() {
-                    u32::from(bytes[0])
-                } else {
-                    let n: u32 = key.strip_prefix('F')?.parse().ok()?;
-                    if !(1..=24).contains(&n) {
-                        return None;
-                    }
-                    0x70 + n - 1
-                });
-            }
-        }
-    }
-    if modifiers & (MOD_CONTROL.0 | MOD_ALT.0 | MOD_WIN.0) == 0 {
+fn popup_size() -> [f32; 2] {
+    POPUP_SIZE
+        .lock()
+        .map(|g| *g)
+        .unwrap_or(crate::integration::placement::DEFAULT_POPUP)
+}
+
+/// What opening the popup found out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PopupOpened {
+    /// The window that was in front before (to search the folder of a File
+    /// Explorer window).
+    pub previous: isize,
+    pub request: PopupRequest,
+}
+
+/// Turns the main window into the popup next to the taskbar and shows it.
+/// `None` when it already was the popup.
+pub fn open_popup(main: isize, request: PopupRequest) -> Option<PopupOpened> {
+    if main == 0 {
         return None;
     }
-    Some(Hotkey { modifiers, vk: vk? })
+    let previous = popup_win::foreground();
+    let (rect, _, _) = popup_win::target(popup_size());
+    popup_win::enter(main, rect).then_some(PopupOpened { previous, request })
 }
 
 // --------------------------------------------------------------------------------------
 // Background message window
 // --------------------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DesktopEvent {
     /// The global hotkey was pressed (the window has already been shown).
     Hotkey,
@@ -135,6 +147,14 @@ pub enum DesktopEvent {
     Exit,
     /// The hotkey could not be registered (another program owns it).
     HotkeyUnavailable,
+    /// The quick search hotkey could not be registered.
+    QuickHotkeyUnavailable,
+    /// The popup was opened (already on screen).
+    PopupOpened(PopupOpened),
+    /// The quick search hotkey was pressed while the popup is open.
+    PopupToggle,
+    /// The quick search hotkey was pressed while the main window is in front.
+    QuickInMain,
 }
 
 const WM_TRAY: u32 = WM_APP + 1;
@@ -142,7 +162,13 @@ const WM_SET_HOTKEY: u32 = WM_APP + 2;
 const WM_SET_TRAY: u32 = WM_APP + 3;
 const WM_QUIT_THREAD: u32 = WM_APP + 4;
 const WM_SHOW_MAIN: u32 = WM_APP + 5;
+const WM_SET_QUICK: u32 = WM_APP + 6;
+const WM_SET_INTERCEPT: u32 = WM_APP + 7;
+const WM_POPUP_READY: u32 = WM_APP + 8;
+const WM_RUN_ACTIONS: u32 = WM_APP + 9;
 const HOTKEY_ID: i32 = 1;
+const QUICK_HOTKEY_ID: i32 = 2;
+const TICK_TIMER: usize = 7;
 const MENU_SHOW: usize = 1;
 const MENU_EXIT: usize = 2;
 const CLASS_NAME: PCWSTR = w!("FindForgeDesktopWindow");
@@ -152,6 +178,7 @@ struct State {
     wake: Box<dyn Fn() + Send>,
     main_window: isize,
     tray: bool,
+    window: isize,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -185,13 +212,16 @@ unsafe fn tray_data(window: HWND) -> NOTIFYICONDATAW {
     data
 }
 
-unsafe fn set_tray(window: HWND, on: bool) {
-    let was = STATE
+fn tray_on() -> bool {
+    STATE
         .lock()
         .ok()
         .and_then(|g| g.as_ref().map(|s| s.tray))
-        .unwrap_or(false);
-    if on == was {
+        .unwrap_or(false)
+}
+
+unsafe fn set_tray(window: HWND, on: bool) {
+    if on == tray_on() {
         return;
     }
     let data = tray_data(window);
@@ -227,6 +257,9 @@ unsafe fn tray_menu(window: HWND) {
         MENU_EXIT => {
             // The main window must be awake to process the exit.
             let main = main_window();
+            if popup_win::is_active() {
+                popup_win::leave(main, false);
+            }
             if main != 0 {
                 let _ = ShowWindow(hwnd(main), SW_SHOWNOACTIVATE);
             }
@@ -244,9 +277,310 @@ fn main_window() -> isize {
         .unwrap_or(0)
 }
 
+fn own_window() -> isize {
+    STATE
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.window))
+        .unwrap_or(0)
+}
+
 fn show_main(event: DesktopEvent) {
     show_and_focus(main_window());
     emit(event);
+}
+
+/// The quick search hotkey, the launcher or Explorer's menu asked for the
+/// popup.
+fn popup_requested(request: PopupRequest, toggle: bool) {
+    let main = main_window();
+    if popup_win::is_active() {
+        if toggle {
+            emit(DesktopEvent::PopupToggle);
+        } else {
+            // A new scope from Explorer's menu while it is open: re-open.
+            // SAFETY: a window of this process.
+            unsafe {
+                let _ = SetForegroundWindow(hwnd(main));
+            }
+            emit(DesktopEvent::PopupOpened(PopupOpened {
+                previous: 0,
+                request,
+            }));
+        }
+        return;
+    }
+    if toggle && is_visible(main) && is_foreground(main) {
+        // Already working in FindForge: its own search box is right there.
+        emit(DesktopEvent::QuickInMain);
+        return;
+    }
+    if let Some(opened) = open_popup(main, request) {
+        emit(DesktopEvent::PopupOpened(opened));
+    }
+}
+
+// --------------------------------------------------------------------------------------
+// Taking over Windows search (experimental, off by default)
+// --------------------------------------------------------------------------------------
+
+struct Take {
+    logic: Interceptor,
+    keyboard: Option<HHOOK>,
+    front: Option<HWINEVENTHOOK>,
+    /// Actions decided inside the keyboard hook, run right after it.
+    queued: Vec<Action>,
+}
+
+// SAFETY: the hook handles are only used on the desktop thread.
+unsafe impl Send for Take {}
+
+static TAKE: Mutex<Option<Take>> = Mutex::new(None);
+
+fn now_ms() -> u64 {
+    // SAFETY: no arguments.
+    unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
+}
+
+/// The program of the window in front.
+unsafe fn front_of(window: HWND) -> Front {
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(window, Some(&mut pid));
+    if pid == 0 {
+        return Front::Other;
+    }
+    if pid == GetCurrentProcessId() {
+        return Front::Popup;
+    }
+    let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+        return Front::Other;
+    };
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    let ok = QueryFullProcessImageNameW(
+        process,
+        PROCESS_NAME_WIN32,
+        PWSTR(buf.as_mut_ptr()),
+        &mut len,
+    )
+    .is_ok();
+    let _ = CloseHandle(process);
+    if !ok {
+        return Front::Other;
+    }
+    intercept::classify(&String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+unsafe extern "system" fn front_changed(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _window: HWND,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    let front_window = GetForegroundWindow();
+    let front = front_of(front_window);
+    let actions = match TAKE.lock() {
+        Ok(mut g) => match g.as_mut() {
+            Some(t) => t
+                .logic
+                .front_changed(front, front_window.0 as isize, now_ms()),
+            None => Vec::new(),
+        },
+        Err(_) => Vec::new(),
+    };
+    run_actions(actions);
+}
+
+fn key_down(vk: VIRTUAL_KEY) -> bool {
+    // SAFETY: no pointers.
+    unsafe { (GetAsyncKeyState(i32::from(vk.0)) as u16 & 0x8000) != 0 }
+}
+
+unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let info = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+        let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+        let injected = info.flags.0 & LLKHF_INJECTED.0 != 0;
+        let key = intercept::Key {
+            vk: info.vkCode as u16,
+            down,
+            shift: key_down(VK_SHIFT),
+        };
+        let mods = intercept::Mods {
+            ctrl: key_down(VK_CONTROL),
+            alt: key_down(VK_MENU),
+            win: key_down(VK_LWIN) || key_down(VK_RWIN),
+        };
+        // Never wait inside the hook: if the lock is busy, let the key pass.
+        if let Ok(mut g) = TAKE.try_lock() {
+            if let Some(t) = g.as_mut() {
+                let (verdict, actions) = t.logic.key(key, mods, injected, now_ms());
+                if !actions.is_empty() {
+                    t.queued.extend(actions);
+                    let own = own_window();
+                    let _ = PostMessageW(hwnd(own), WM_RUN_ACTIONS, WPARAM(0), LPARAM(0));
+                }
+                if verdict == intercept::Verdict::Swallow {
+                    return LRESULT(1);
+                }
+            }
+        }
+    }
+    CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+}
+
+fn send_keys(keys: &[intercept::Key]) {
+    let mut inputs: Vec<INPUT> = Vec::new();
+    let key = |vk: u16, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: 0,
+                dwFlags: if up {
+                    KEYEVENTF_KEYUP
+                } else {
+                    KEYBD_EVENT_FLAGS(0)
+                },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let shift_now = key_down(VK_SHIFT);
+    for k in keys {
+        let wrap = k.down && k.shift && !shift_now;
+        if wrap {
+            inputs.push(key(VK_SHIFT.0, false));
+        }
+        inputs.push(key(k.vk, !k.down));
+        if wrap {
+            inputs.push(key(VK_SHIFT.0, true));
+        }
+    }
+    if !inputs.is_empty() {
+        // SAFETY: a valid slice of keyboard inputs.
+        unsafe {
+            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+}
+
+/// Carries out what the take-over logic decided (on the desktop thread).
+fn run_actions(actions: Vec<Action>) {
+    for a in actions {
+        match a {
+            Action::Hook => {
+                // SAFETY: a low-level hook in this process, on this thread
+                // (which runs a message loop); removed by Unhook / turn off.
+                unsafe {
+                    let module = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
+                    let h =
+                        SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), HINSTANCE(module.0), 0)
+                            .ok();
+                    if let Ok(mut g) = TAKE.lock() {
+                        if let Some(t) = g.as_mut() {
+                            if let Some(old) = t.keyboard.take() {
+                                let _ = UnhookWindowsHookEx(old);
+                            }
+                            t.keyboard = h;
+                        }
+                    }
+                }
+            }
+            Action::Unhook => unhook_keyboard(),
+            Action::Close(window, front) => {
+                // SAFETY: posting / typing only; nothing waits.
+                unsafe {
+                    match front {
+                        // The Start menu closes with Esc.
+                        Front::Start => send_keys(&[
+                            intercept::Key {
+                                vk: VK_ESCAPE.0,
+                                down: true,
+                                shift: false,
+                            },
+                            intercept::Key {
+                                vk: VK_ESCAPE.0,
+                                down: false,
+                                shift: false,
+                            },
+                        ]),
+                        _ => {
+                            let _ = PostMessageW(hwnd(window), WM_CLOSE, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                    let own = own_window();
+                    let _ = SetTimer(hwnd(own), TICK_TIMER, 200, None);
+                }
+            }
+            Action::ShowPopup => popup_requested(PopupRequest::default(), false),
+            Action::Replay(keys) => send_keys(&keys),
+        }
+    }
+}
+
+fn unhook_keyboard() {
+    let old = TAKE
+        .lock()
+        .ok()
+        .and_then(|mut g| g.as_mut().and_then(|t| t.keyboard.take()));
+    if let Some(h) = old {
+        // SAFETY: our own hook.
+        unsafe {
+            let _ = UnhookWindowsHookEx(h);
+        }
+    }
+}
+
+/// Turns the take-over on or off (desktop thread).
+unsafe fn set_take_over(on: bool) {
+    let mut actions = Vec::new();
+    let mut add_front_hook = false;
+    let mut remove_front_hook = None;
+    if let Ok(mut g) = TAKE.lock() {
+        let t = g.get_or_insert_with(|| Take {
+            logic: Interceptor::default(),
+            keyboard: None,
+            front: None,
+            queued: Vec::new(),
+        });
+        actions = t.logic.set_enabled(on);
+        if on && t.front.is_none() {
+            add_front_hook = true;
+        }
+        if !on {
+            remove_front_hook = t.front.take();
+        }
+    }
+    if add_front_hook {
+        let h = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(front_changed),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
+        if !h.is_invalid() {
+            if let Ok(mut g) = TAKE.lock() {
+                if let Some(t) = g.as_mut() {
+                    t.front = Some(h);
+                }
+            }
+        }
+    }
+    if let Some(h) = remove_front_hook {
+        let _ = UnhookWinEvent(h);
+    }
+    run_actions(actions);
+    if !on {
+        unhook_keyboard();
+    }
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -256,16 +590,17 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_HOTKEY if wparam.0 as i32 == QUICK_HOTKEY_ID => {
+            popup_requested(PopupRequest::default(), true);
+            LRESULT(0)
+        }
         WM_HOTKEY => {
             let main = main_window();
-            if is_visible(main) && is_foreground(main) {
+            if popup_win::is_active() {
+                show_main(DesktopEvent::Hotkey);
+            } else if is_visible(main) && is_foreground(main) {
                 // Pressing the hotkey again puts the window away.
-                if STATE
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.as_ref().map(|s| s.tray))
-                    .unwrap_or(false)
-                {
+                if tray_on() {
                     hide_window(main);
                 } else {
                     let _ = ShowWindow(hwnd(main), SW_MINIMIZE);
@@ -279,6 +614,24 @@ unsafe extern "system" fn wnd_proc(
             show_main(DesktopEvent::Show);
             LRESULT(0)
         }
+        WM_COPYDATA => {
+            let data = &*(lparam.0 as *const COPYDATASTRUCT);
+            if data.dwData == launcher::COPYDATA_KIND && !data.lpData.is_null() {
+                let units = std::slice::from_raw_parts(
+                    data.lpData as *const u16,
+                    (data.cbData / 2) as usize,
+                );
+                if let Some(req) = launcher::decode(units) {
+                    // Answer at once; open the popup right after.
+                    if let Ok(mut g) = PENDING.lock() {
+                        *g = Some(req);
+                    }
+                    let _ = PostMessageW(window, WM_RUN_ACTIONS, WPARAM(1), LPARAM(0));
+                    return LRESULT(1);
+                }
+            }
+            LRESULT(0)
+        }
         WM_TRAY => {
             match lparam.0 as u32 {
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK => show_main(DesktopEvent::Show),
@@ -287,18 +640,27 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
-        WM_SET_HOTKEY => {
-            let _ = UnregisterHotKey(window, HOTKEY_ID);
+        WM_SET_HOTKEY | WM_SET_QUICK => {
+            let id = if msg == WM_SET_HOTKEY {
+                HOTKEY_ID
+            } else {
+                QUICK_HOTKEY_ID
+            };
+            let _ = UnregisterHotKey(window, id);
             if lparam.0 != 0
                 && RegisterHotKey(
                     window,
-                    HOTKEY_ID,
+                    id,
                     HOT_KEY_MODIFIERS(wparam.0 as u32) | MOD_NOREPEAT,
                     lparam.0 as u32,
                 )
                 .is_err()
             {
-                emit(DesktopEvent::HotkeyUnavailable);
+                emit(if msg == WM_SET_HOTKEY {
+                    DesktopEvent::HotkeyUnavailable
+                } else {
+                    DesktopEvent::QuickHotkeyUnavailable
+                });
             }
             LRESULT(0)
         }
@@ -306,8 +668,53 @@ unsafe extern "system" fn wnd_proc(
             set_tray(window, wparam.0 != 0);
             LRESULT(0)
         }
+        WM_SET_INTERCEPT => {
+            set_take_over(wparam.0 != 0);
+            LRESULT(0)
+        }
+        WM_POPUP_READY => {
+            let actions = TAKE
+                .lock()
+                .ok()
+                .and_then(|mut g| g.as_mut().map(|t| t.logic.popup_ready()))
+                .unwrap_or_default();
+            run_actions(actions);
+            LRESULT(0)
+        }
+        WM_RUN_ACTIONS => {
+            if wparam.0 == 1 {
+                let req = PENDING.lock().ok().and_then(|mut g| g.take());
+                if let Some(req) = req {
+                    popup_requested(req, false);
+                }
+            }
+            let actions: Vec<Action> = TAKE
+                .lock()
+                .ok()
+                .and_then(|mut g| g.as_mut().map(|t| std::mem::take(&mut t.queued)))
+                .unwrap_or_default();
+            run_actions(actions);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TICK_TIMER => {
+            let (actions, busy) = TAKE
+                .lock()
+                .ok()
+                .and_then(|mut g| {
+                    g.as_mut()
+                        .map(|t| (t.logic.tick(now_ms()), t.logic.handing_over()))
+                })
+                .unwrap_or_default();
+            if !busy {
+                let _ = KillTimer(window, TICK_TIMER);
+            }
+            run_actions(actions);
+            LRESULT(0)
+        }
         WM_QUIT_THREAD => {
             let _ = UnregisterHotKey(window, HOTKEY_ID);
+            let _ = UnregisterHotKey(window, QUICK_HOTKEY_ID);
+            set_take_over(false);
             set_tray(window, false);
             let _ = DestroyWindow(window);
             LRESULT(0)
@@ -320,8 +727,11 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-/// Handle to the background message window. Dropping it removes the hotkey
-/// and the tray icon.
+/// A popup request handed over by another FindForge process.
+static PENDING: Mutex<Option<PopupRequest>> = Mutex::new(None);
+
+/// Handle to the background message window. Dropping it removes the
+/// hotkeys, the hooks and the tray icon.
 pub struct Desktop {
     window: isize,
 }
@@ -340,6 +750,7 @@ impl Desktop {
                 wake,
                 main_window,
                 tray: false,
+                window: 0,
             });
         }
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<isize>();
@@ -375,6 +786,11 @@ impl Desktop {
                         let _ = ready_tx.send(0);
                         return;
                     };
+                    if let Ok(mut g) = STATE.lock() {
+                        if let Some(s) = g.as_mut() {
+                            s.window = window.0 as isize;
+                        }
+                    }
                     let _ = ready_tx.send(window.0 as isize);
                     let mut msg = MSG::default();
                     while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
@@ -404,14 +820,56 @@ impl Desktop {
         }
     }
 
+    /// Registers (or removes) the quick search popup's hotkey.
+    pub fn set_quick_hotkey(&self, hotkey: Option<Hotkey>) {
+        match hotkey {
+            Some(h) => self.post(WM_SET_QUICK, h.modifiers as usize, h.vk as isize),
+            None => self.post(WM_SET_QUICK, 0, 0),
+        }
+    }
+
     pub fn set_tray(&self, on: bool) {
         self.post(WM_SET_TRAY, usize::from(on), 0);
+    }
+
+    /// Turns the take-over of Windows search on or off.
+    pub fn set_take_over(&self, on: bool) {
+        self.post(WM_SET_INTERCEPT, usize::from(on), 0);
+    }
+
+    /// The popup's search box has the keyboard (keys kept back from Windows
+    /// search are typed into it now).
+    pub fn popup_ready(&self) {
+        self.post(WM_POPUP_READY, 0, 0);
     }
 }
 
 impl Drop for Desktop {
     fn drop(&mut self) {
         self.post(WM_QUIT_THREAD, 0, 0);
+    }
+}
+
+/// Is the key combination free right now? Registers it for a moment on a
+/// throw-away basis and gives it back at once. (Only says whether another
+/// program holds it; FindForge's own registration counts as taken.)
+pub fn hotkey_free(h: Hotkey) -> bool {
+    // SAFETY: a thread-level registration (no window), removed right away.
+    unsafe {
+        const PROBE_ID: i32 = 0xBFF0;
+        if RegisterHotKey(
+            HWND::default(),
+            PROBE_ID,
+            HOT_KEY_MODIFIERS(h.modifiers) | MOD_NOREPEAT,
+            h.vk,
+        )
+        .is_ok()
+        {
+            let _ = UnregisterHotKey(HWND::default(), PROBE_ID);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -445,11 +903,15 @@ fn try_claim() -> Option<InstanceGuard> {
 }
 
 /// Claims the "running copy" role. Returns `None` when another copy already
-/// has it; that copy is asked to show its window.
+/// has it; that copy is asked to show its window, or with `popup`, its quick
+/// search popup.
 ///
 /// With `wait`, the claim is retried for that long first: a copy that was
 /// just told to restart with other rights needs a moment to exit.
-pub fn single_instance(wait: Option<std::time::Duration>) -> Option<InstanceGuard> {
+pub fn single_instance(
+    wait: Option<std::time::Duration>,
+    popup: Option<&PopupRequest>,
+) -> Option<InstanceGuard> {
     let started = std::time::Instant::now();
     loop {
         if let Some(guard) = try_claim() {
@@ -462,11 +924,40 @@ pub fn single_instance(wait: Option<std::time::Duration>) -> Option<InstanceGuar
             _ => break,
         }
     }
-    // SAFETY: plain Win32 calls with valid strings.
+    // SAFETY: plain Win32 calls with valid strings and buffers.
     unsafe {
         if let Ok(other) = FindWindowW(CLASS_NAME, PCWSTR::null()) {
             if !other.is_invalid() {
-                let _ = PostMessageW(other, WM_SHOW_MAIN, WPARAM(0), LPARAM(0));
+                // This process was started by the user, so it may hand the
+                // right to come to the front over to the running copy.
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(other, Some(&mut pid));
+                if pid != 0 {
+                    let _ = AllowSetForegroundWindow(pid);
+                }
+                match popup {
+                    Some(req) => {
+                        let data = launcher::encode(req);
+                        let cds = COPYDATASTRUCT {
+                            dwData: launcher::COPYDATA_KIND,
+                            cbData: (data.len() * 2) as u32,
+                            lpData: data.as_ptr() as *mut std::ffi::c_void,
+                        };
+                        let mut result = 0usize;
+                        let _ = SendMessageTimeoutW(
+                            other,
+                            WM_COPYDATA,
+                            WPARAM(0),
+                            LPARAM(&cds as *const _ as isize),
+                            SMTO_ABORTIFHUNG,
+                            2000,
+                            Some(&mut result),
+                        );
+                    }
+                    None => {
+                        let _ = PostMessageW(other, WM_SHOW_MAIN, WPARAM(0), LPARAM(0));
+                    }
+                }
             }
         }
     }
@@ -477,79 +968,15 @@ pub fn single_instance(wait: Option<std::time::Duration>) -> Option<InstanceGuar
 // Start with Windows
 // --------------------------------------------------------------------------------------
 
-const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-const RUN_VALUE: &str = "FindForge";
-
-/// The command stored in the Run key for this executable.
-fn autostart_command() -> Option<String> {
-    let exe = std::env::current_exe().ok()?;
-    Some(format!("\"{}\" --tray", exe.display()))
-}
-
 /// Is FindForge set to start when the user signs in?
 pub fn autostart_enabled() -> bool {
-    let (key, value) = (wide(RUN_KEY), wide(RUN_VALUE));
-    // SAFETY: valid strings; the key is closed.
-    unsafe {
-        let mut h = HKEY::default();
-        if RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR(key.as_ptr()),
-            0,
-            KEY_QUERY_VALUE,
-            &mut h,
-        )
-        .is_err()
-        {
-            return false;
-        }
-        let found = RegQueryValueExW(h, PCWSTR(value.as_ptr()), None, None, None, None).is_ok();
-        let _ = RegCloseKey(h);
-        found
-    }
+    registry::autostart_enabled(&registry::Hive::real())
 }
 
 /// Adds or removes the per-user "start with Windows" entry.
 pub fn set_autostart(on: bool) -> Result<(), String> {
-    let (key, value) = (wide(RUN_KEY), wide(RUN_VALUE));
-    // SAFETY: valid strings and buffers; the key is closed.
-    unsafe {
-        let mut h = HKEY::default();
-        RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR(key.as_ptr()),
-            0,
-            PCWSTR::null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_SET_VALUE,
-            None,
-            &mut h,
-            None,
-        )
-        .ok()
-        .map_err(|e| format!("Could not open the startup list: {e}"))?;
-        let result = if on {
-            let cmd = autostart_command().ok_or("Could not find the program path.")?;
-            let data = wide(&cmd);
-            let bytes = std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 2);
-            RegSetValueExW(h, PCWSTR(value.as_ptr()), 0, REG_SZ, Some(bytes))
-                .ok()
-                .map_err(|e| format!("Could not add the startup entry: {e}"))
-        } else {
-            let r = RegDeleteValueW(h, PCWSTR(value.as_ptr()));
-            // Already absent is fine.
-            if r.is_ok() || r.0 == 2 {
-                Ok(())
-            } else {
-                Err(format!(
-                    "Could not remove the startup entry (code {}).",
-                    r.0
-                ))
-            }
-        };
-        let _ = RegCloseKey(h);
-        result
-    }
+    let exe = crate::integration::exe_path().ok_or("Could not find the program path.")?;
+    registry::set_autostart(&registry::Hive::real(), &exe, on)
 }
 
 #[cfg(test)]
@@ -562,7 +989,6 @@ mod tests {
         let first = try_claim();
         if first.is_some() {
             assert!(try_claim().is_none(), "a second claim must fail");
-            assert!(single_instance(Some(std::time::Duration::from_millis(250))).is_none());
             drop(first);
             let again = try_claim();
             assert!(
@@ -571,31 +997,7 @@ mod tests {
             );
         }
         // (If a real FindForge is running on this PC the role is taken:
-        // nothing to check then, and nothing is disturbed.)
-    }
-
-    #[test]
-    fn hotkeys() {
-        assert_eq!(
-            parse_hotkey("Ctrl+Alt+F"),
-            Some(Hotkey {
-                modifiers: MOD_CONTROL.0 | MOD_ALT.0,
-                vk: b'F' as u32
-            })
-        );
-        assert_eq!(
-            parse_hotkey(" win + shift + f9 "),
-            Some(Hotkey {
-                modifiers: MOD_WIN.0 | MOD_SHIFT.0,
-                vk: 0x78
-            })
-        );
-        assert_eq!(parse_hotkey("Alt+Space").map(|h| h.vk), Some(0x20));
-        assert_eq!(parse_hotkey("F"), None, "a modifier is required");
-        assert_eq!(parse_hotkey("Shift+F"), None, "Shift alone is not enough");
-        assert_eq!(parse_hotkey("Ctrl+"), None);
-        assert_eq!(parse_hotkey("Ctrl+A+B"), None);
-        assert_eq!(parse_hotkey("Ctrl+F25"), None);
-        assert_eq!(parse_hotkey(""), None);
+        // nothing to check then, and nothing is disturbed. single_instance
+        // itself is not called: it would message a running FindForge.)
     }
 }

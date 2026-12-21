@@ -38,6 +38,17 @@ pub struct Options {
     pub start_hidden: bool,
     /// Text to put in the search box.
     pub initial_query: Option<String>,
+    /// Started with `--popup` (FindForge was not running yet): open the
+    /// quick search popup once ready.
+    pub popup: Option<crate::integration::launcher::PopupRequest>,
+}
+
+/// The two pages of Settings.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SettingsPage {
+    #[default]
+    General,
+    Integration,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -65,6 +76,8 @@ pub enum Msg {
         failed: Vec<(String, String)>,
         skipped: usize,
     },
+    /// The folder of a File Explorer window, for the popup (lookup number).
+    QuickScope(u64, Option<String>),
 }
 
 pub struct Toast {
@@ -244,14 +257,23 @@ pub struct App {
 
     pub(super) tx: Sender<Msg>,
     rx: Receiver<Msg>,
-    desktop: Option<Desktop>,
+    pub(super) desktop: Option<Desktop>,
     desk_rx: Receiver<DesktopEvent>,
     quitting: bool,
+    /// The quick search popup.
+    pub(super) quick: super::quick::Quick,
+    /// Open the popup when the start-up hiding is done (`--popup`).
+    pending_popup: Option<crate::integration::launcher::PopupRequest>,
+    /// Settings: which page (general or Windows integration).
+    pub(super) settings_page: SettingsPage,
+    /// The Windows integration page's own state.
+    pub(super) integration: super::integration_page::PageState,
     /// Frames left before a `--tray` start hides the window (the window
     /// system shows it right after the first frame, so hiding must wait).
     hide_countdown: u8,
     pub(super) logo: Option<TextureHandle>,
     shot: Option<Shot>,
+    screenshot_run: bool,
     /// For screenshots: what to select once results are in.
     pub(super) pending_demo_select: Option<DemoSelect>,
     /// The demo's own right-click menu: where (None: by the focused item)
@@ -370,7 +392,16 @@ impl App {
                 d.set_hotkey(desktop::parse_hotkey(&settings.hotkey));
             }
             d.set_tray(settings.tray_icon);
+            if settings.quick_enabled {
+                d.set_quick_hotkey(desktop::parse_hotkey(&settings.quick_hotkey));
+                d.set_take_over(settings.quick_replace_search);
+            }
         }
+        desktop::set_popup_size(
+            settings
+                .quick_size
+                .unwrap_or(crate::integration::placement::DEFAULT_POPUP),
+        );
         let mut app = App {
             demo,
             elevated: if demo { true } else { sys::is_elevated() },
@@ -433,9 +464,14 @@ impl App {
             rx,
             desktop,
             desk_rx,
+            quick: Default::default(),
+            pending_popup: if live { options.popup.clone() } else { None },
+            settings_page: SettingsPage::General,
+            integration: Default::default(),
             quitting: false,
             hide_countdown: if options.start_hidden && live { 4 } else { 0 },
             logo,
+            screenshot_run: options.screenshot.is_some(),
             shot: options.screenshot.clone().map(|path| Shot {
                 path,
                 frames: 0,
@@ -518,6 +554,43 @@ impl App {
             "context-menu" => {
                 self.pending_demo_select = Some(DemoSelect::Menu(vec![1, 2]));
             }
+            // 1.4.0: the quick search popup and the Windows integration page.
+            "quick" => {
+                self.quick.open = true;
+                self.quick.text = "report".into();
+                self.quick.cursor = 1;
+            }
+            "quick-scoped" => {
+                self.quick.open = true;
+                self.quick.text = "2026".into();
+                self.quick.tab = 3;
+                self.quick.scope = Some("C:\\Users\\Alex\\Documents".into());
+            }
+            "quick-empty" => self.quick.open = true,
+            "integration" => {
+                // As on a fresh install: nothing turned on.
+                self.tab = Tab::Settings;
+                self.settings_page = SettingsPage::Integration;
+                self.settings.tray_icon = false;
+                self.settings.hotkey_enabled = false;
+            }
+            "integration-more" => {
+                self.tab = Tab::Settings;
+                self.settings_page = SettingsPage::Integration;
+                self.settings.quick_enabled = true;
+                self.settings.quick_replace_search = true;
+                self.integration.demo_status.explorer_menu = true;
+                self.integration.scroll_to = Some(520.0);
+            }
+            "integration-on" => {
+                self.tab = Tab::Settings;
+                self.settings_page = SettingsPage::Integration;
+                self.settings.quick_enabled = true;
+                self.settings.quick_explorer_scope = true;
+                self.integration.demo_status.explorer_menu = true;
+                self.integration.demo_status.launcher_shortcut = true;
+            }
+            "offer" => self.integration.offer_open = true,
             "path-tooltip" | "path-tooltip-icons" | "path-tooltip-rtl" => {
                 self.force_path_tip = true;
                 if view == "path-tooltip-icons" {
@@ -897,6 +970,10 @@ impl App {
 
     /// Remembers the window size, to open the same way next time.
     fn watch_window(&mut self, ctx: &egui::Context) {
+        if self.quick.open || crate::integration::popup_win::is_active() {
+            // The popup's size is not the main window's.
+            return;
+        }
         let (rect, maximized, minimized) = ctx.input(|i| {
             let v = i.viewport();
             (
@@ -976,6 +1053,7 @@ impl App {
                 Msg::Icon(key, image) => self.icons.loaded(ctx, key, image),
                 Msg::Preview(loaded) => self.preview.loaded(ctx, loaded),
                 Msg::Removed(path) => self.engine.note_removed(&path),
+                Msg::QuickScope(token, folder) => self.quick_scope_found(token, folder),
                 Msg::RatingsWritten {
                     stars,
                     ok,
@@ -987,6 +1065,10 @@ impl App {
         while let Ok(ev) = self.desk_rx.try_recv() {
             match ev {
                 DesktopEvent::Hotkey | DesktopEvent::Show => {
+                    // The window was turned back from the popup already.
+                    if self.quick.open {
+                        self.close_quick(ctx, true);
+                    }
                     self.tab = Tab::Search;
                     self.focus_search = true;
                     self.select_search_text = true;
@@ -1002,6 +1084,20 @@ impl App {
                     ),
                     true,
                 ),
+                DesktopEvent::QuickHotkeyUnavailable => self.toast(
+                    format!(
+                        "The quick search key {} is already used by another program. Pick another in Settings › Windows integration.",
+                        self.settings.quick_hotkey
+                    ),
+                    true,
+                ),
+                DesktopEvent::PopupOpened(opened) => self.quick_opened(ctx, opened),
+                DesktopEvent::PopupToggle => self.close_quick(ctx, false),
+                DesktopEvent::QuickInMain => {
+                    self.tab = Tab::Search;
+                    self.focus_search = true;
+                    self.select_search_text = true;
+                }
             }
         }
     }
@@ -1015,7 +1111,21 @@ impl App {
                 None
             });
             d.set_tray(self.settings.tray_icon);
+            let quick = self.settings.quick_enabled;
+            d.set_quick_hotkey(if quick {
+                desktop::parse_hotkey(&self.settings.quick_hotkey)
+            } else {
+                None
+            });
+            d.set_take_over(quick && self.settings.quick_replace_search);
         }
+        desktop::set_popup_size(self.popup_size());
+    }
+
+    /// Ends FindForge.
+    pub(super) fn quit(&mut self, ctx: &egui::Context) {
+        self.quitting = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     pub(super) fn modal_open(&self) -> bool {
@@ -1028,6 +1138,16 @@ impl App {
     }
 
     fn handle_close(&mut self, ctx: &egui::Context) {
+        if self.quick.open
+            && !self.quitting
+            && !self.screenshot_run
+            && ctx.input(|i| i.viewport().close_requested())
+        {
+            // Alt+F4 in the popup closes the popup only.
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.close_quick(ctx, false);
+            return;
+        }
         if ctx.input(|i| i.viewport().close_requested())
             && !self.quitting
             && self.settings.close_to_tray
@@ -1044,7 +1164,14 @@ impl App {
             ctx.request_repaint();
         } else if self.hide_countdown == 1 {
             self.hide_countdown = 0;
-            if self.settings.tray_icon && self.desktop.is_some() {
+            if let Some(req) = self.pending_popup.take() {
+                // Started for the popup: the window becomes the popup at once.
+                self.quick.from_launch = true;
+                self.open_quick_here(ctx, req);
+                if !self.quick.open {
+                    self.quick.from_launch = false;
+                }
+            } else if self.settings.tray_icon && self.desktop.is_some() {
                 desktop::hide_window(self.hwnd);
             } else {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
@@ -1060,8 +1187,15 @@ impl App {
             ctx.set_pixels_per_point(1.0);
         }
         if shot.frames == 3 {
-            // Now that one point is one pixel, this gives an exact 1280 x 800 image.
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(1280.0, 800.0)));
+            // Now that one point is one pixel, this gives an exact 1280 x 800
+            // image (the popup: its default size).
+            let size = if self.quick.open {
+                let [w, h] = crate::integration::placement::DEFAULT_POPUP;
+                vec2(w, h)
+            } else {
+                vec2(1280.0, 800.0)
+            };
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
         }
         let image = ctx.input(|i| {
             i.events.iter().find_map(|e| match e {
@@ -1101,6 +1235,12 @@ impl App {
 
     pub(super) fn taking_screenshot(&self) -> bool {
         self.shot.is_some()
+    }
+
+    /// Started with `--screenshot` (also after the picture is taken, while
+    /// the window closes).
+    pub(super) fn screenshot_run(&self) -> bool {
+        self.screenshot_run
     }
 
     // ----------------------------------------------------------------------------------
@@ -2395,6 +2535,16 @@ impl eframe::App for App {
         }
         self.handle_close(ctx);
         self.handle_screenshot(ctx);
+        if crate::integration::popup_win::is_active() && !self.quick.open {
+            // The window became the popup on another thread and its event is
+            // still on the way: draw the popup, never the main window, in it.
+            self.quick.begin();
+        }
+        if self.quick.open {
+            self.quick_ui(ctx);
+            self.toasts_ui(ctx);
+            return;
+        }
         self.drive_search(ctx);
         self.handle_keys(ctx);
 
@@ -2425,6 +2575,7 @@ impl eframe::App for App {
         }
         self.dialogs(ctx);
         self.about_dialog(ctx);
+        self.integration_offer(ctx);
         self.toasts_ui(ctx);
         if self.status.busy || self.engine.rating_progress().is_some() {
             ctx.request_repaint_after(Duration::from_millis(200));

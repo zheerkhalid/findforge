@@ -1055,7 +1055,7 @@ impl App {
                 // Tools on the right first, so the chips know how much room is left.
                 let compact = ui.available_width() < 980.0;
                 let tools_width = if compact { 420.0 } else { 600.0 };
-                let chips_width = ui.available_width() - tools_width;
+                let chips_width = (ui.available_width() - tools_width).max(0.0);
                 ui.allocate_ui_with_layout(
                     vec2(chips_width, 34.0),
                     Layout::left_to_right(Align::Center),

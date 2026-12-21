@@ -3,6 +3,27 @@
 All notable changes to FindForge are listed here, newest first.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [1.4.0] - 2026-12-21
+
+### Added
+
+Everything in this release is **off until you turn it on**, in the new **Settings › Windows integration** page. Each switch says in plain words what it does and what it changes on the PC; all of it is per user (no administrator rights), and **Remove all integration** (or the uninstaller, or `FindForge.exe --remove-integration`) takes it all out again.
+
+- **Quick search popup.** A small, borderless search window next to the taskbar, opened from anywhere with a key combination (suggested: **Ctrl+Alt+Space**; pick your own with **Record** or by typing it). Type and the results come from the same live index, on a search thread of its own, so the main window's search is left as it was. Tabs narrow it to **All, Files, Folders, Documents, Pictures, Videos, Audio or Programs** (Ctrl+Tab, or Ctrl+1…8). **Enter** opens, **Ctrl+Enter** or **Ctrl+Shift+E** shows the item in its folder, a **right-click** gives the Explorer menu, double-click opens, and **Esc** or a click elsewhere closes it. Results show the Windows icon, the name, the folder, the size and the date; right-to-left names are drawn joined. The **Open in FindForge** button carries the search over to the main window. The popup sits against the taskbar of the screen the mouse is on, wherever that taskbar is (bottom, top, left or right, also auto-hidden), lines up with the taskbar button it was opened from, is scaled for that screen's DPI, and can be resized from the corner away from the taskbar; the size is remembered.
+- **The popup opens fast.** When FindForge runs in the tray, its own window is given the popup's shape and place while still hidden and then shown: no new window and no new drawing context are made. Closing it gives the main window back its size, place and state.
+- **Hotkey checks.** The key combination is checked against the shortcuts Windows keeps for itself (Win+letter, Win+Alt+R and others, Alt+Space, Alt+F4…), combinations that usually get in the way (Ctrl+Alt+letter types characters through AltGr on many keyboard layouts, Ctrl+letter, Alt+letter, Ctrl+Space…) and FindForge's own main-window hotkey. **Check if it is free** asks Windows whether another running program holds it.
+- **Taskbar button.** **Add to Start menu** creates “FindForge Quick Search” in your Start menu; right-click it in Start › **Pin to taskbar** for a button that opens the popup. FindForge never pins anything itself. The shortcut has an application ID of its own, so a pinned button stays separate from FindForge's window button. It runs `FindForge.exe --popup`, which hands the request to the running FindForge (or starts one).
+- **“Search with FindForge” in File Explorer.** An optional item in the right-click menu of folders, drives and the empty space in a folder window: the popup opens searching only that folder (shown as a chip; click it to search everywhere). On Windows 11 it is under “Show more options”.
+- **Search the open folder.** Optionally, pressing the popup's key while File Explorer is in front searches only the folder that window shows (active tab), read through the shell's documented list of open folder windows.
+- **Open FindForge instead of Windows search (experimental).** When you press Win+S, or open Start and start typing, Windows search closes and the popup opens with what you typed. FindForge only watches which window is in front; just while Start or Windows search is open, it reads the keyboard, keeps the typed keys back and types them again into the popup. Keys with Ctrl, Alt or Win pass through and leave Start alone; if the popup does not get the keyboard within 1.5 seconds the keys are given back, so nothing typed is lost. No system setting is changed and no program is modified.
+- **First start:** a one-time, dismissable note offers these options. Nothing is turned on by it.
+- Command line: `--popup [--in <folder>]` and `--remove-integration`.
+
+### Changed
+
+- Settings has two pages: **General** and **Windows integration**. The hotkey, tray, start-with-Windows and administrator settings moved to the new page. “Start with Windows” starts hidden in the tray, ready for the popup.
+- The uninstaller also removes the Explorer menu item and the launcher shortcut.
+
 ## [1.3.1] - 2026-12-20
 
 ### Added
