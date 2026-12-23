@@ -66,10 +66,17 @@ pub fn drive_root_of(path: &str) -> Option<String> {
     }
 }
 
-/// All drive letters with a mounted volume.
-pub fn list() -> Vec<VolumeInfo> {
+/// The drive letters in use, one bit each (no disk is touched).
+pub fn mask() -> u32 {
     // SAFETY: no arguments.
-    let mask = unsafe { GetLogicalDrives() };
+    unsafe { GetLogicalDrives() }
+}
+
+/// The built-in and removable drives with a mounted volume. Network and
+/// optical drives are left out without asking them anything: one that does
+/// not answer would hold everything up.
+pub fn list() -> Vec<VolumeInfo> {
+    let mask = mask();
     let mut out = Vec::new();
     for i in 0..26u32 {
         if mask & (1 << i) == 0 {
@@ -86,6 +93,9 @@ pub fn list() -> Vec<VolumeInfo> {
             5 => DriveKind::Optical,
             _ => DriveKind::Other,
         };
+        if !matches!(kind, DriveKind::Fixed | DriveKind::Removable) {
+            continue;
+        }
         let Some((label, fs, serial)) = volume_information(&root) else {
             continue;
         };

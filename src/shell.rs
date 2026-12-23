@@ -35,7 +35,7 @@ use windows::Win32::UI::Shell::{
     SHBindToParent, SHCreateShellItemArrayFromIDLists, SHDoDragDrop, SHFileOperationW,
     SHGetFileInfoW, SHObjectProperties, SHOpenFolderAndSelectItems, SHParseDisplayName,
     SetWindowSubclass, CMF_CANRENAME, CMF_EXTENDEDVERBS, CMF_NORMAL, CMINVOKECOMMANDINFO,
-    FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE, GCS_VERBW,
+    FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT, FOF_WANTNUKEWARNING, FO_DELETE, GCS_VERBW,
     SHFILEINFOW, SHFILEOPSTRUCTW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGFI_TYPENAME,
     SHGFI_USEFILEATTRIBUTES, SHOP_FILEPATH,
 };
@@ -496,12 +496,14 @@ pub const SHOW_IN_FOLDER_LABEL: &str = "Show in folder\tCtrl+Shift+E";
 /// other folders than the first are left out.
 ///
 /// With `rating`, a "Rating" submenu (0–5 stars) comes first; with
-/// `show_in_folder`, a "Show in folder" item follows it.
+/// `show_in_folder`, a "Show in folder" item follows it. Explorer's Rename is
+/// offered only with `rename` (the caller has to show a box for the name).
 pub fn context_menu(
     window: isize,
     paths: &[String],
     rating: bool,
     show_in_folder: bool,
+    rename: bool,
 ) -> Result<MenuChoice, String> {
     ensure_com();
     let Some(first) = paths.first() else {
@@ -530,7 +532,10 @@ pub fn context_menu(
             .GetUIObjectOf(hwnd(window), &children, None)
             .map_err(|e| e.to_string())?;
         let menu = CreatePopupMenu().map_err(|e| e.to_string())?;
-        let mut flags = CMF_NORMAL | CMF_CANRENAME;
+        let mut flags = CMF_NORMAL;
+        if rename {
+            flags |= CMF_CANRENAME;
+        }
         if GetKeyState(VK_SHIFT.0 as i32) < 0 {
             flags |= CMF_EXTENDEDVERBS;
         }
@@ -658,8 +663,10 @@ pub fn context_menu(
 // Changing files (only ever on an explicit user action)
 // --------------------------------------------------------------------------------------
 
-/// Sends files and folders to the Recycle Bin.
-pub fn recycle(paths: &[String]) -> Result<(), String> {
+/// Sends files and folders to the Recycle Bin. Where there is none (network
+/// and many USB drives, files larger than it), Windows asks before it deletes
+/// for good; `window` owns that question.
+pub fn recycle(window: isize, paths: &[String]) -> Result<(), String> {
     if paths.is_empty() {
         return Ok(());
     }
@@ -674,9 +681,11 @@ pub fn recycle(paths: &[String]) -> Result<(), String> {
     }
     from.push(0);
     let mut op = SHFILEOPSTRUCTW {
+        hwnd: hwnd(window),
         wFunc: FO_DELETE,
         pFrom: PCWSTR(from.as_ptr()),
-        fFlags: (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_SILENT.0 | FOF_NOERRORUI.0) as u16,
+        fFlags: (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_WANTNUKEWARNING.0 | FOF_SILENT.0)
+            as u16,
         ..Default::default()
     };
     // SAFETY: the buffer outlives the call.
@@ -996,10 +1005,10 @@ mod tests {
         let d = temp_dir("recycle");
         let f = d.join("to-bin.txt");
         std::fs::write(&f, "bye").unwrap();
-        assert!(recycle(&["relative.txt".to_string()]).is_err());
-        recycle(&[f.to_string_lossy().into_owned()]).unwrap();
+        assert!(recycle(0, &["relative.txt".to_string()]).is_err());
+        recycle(0, &[f.to_string_lossy().into_owned()]).unwrap();
         assert!(!f.exists());
-        assert!(recycle(&[]).is_ok());
+        assert!(recycle(0, &[]).is_ok());
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -1123,7 +1132,7 @@ mod tests {
     fn missing_files_are_reported() {
         assert!(open("C:\\findforge-missing\\nothing.txt").is_err());
         assert!(reveal("C:\\findforge-missing\\nothing.txt").is_err());
-        assert!(context_menu(0, &[], false, true).is_ok());
+        assert!(context_menu(0, &[], false, true, true).is_ok());
         assert!(reveal_many(&[]).is_err());
     }
 }

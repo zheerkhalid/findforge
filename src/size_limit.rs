@@ -222,6 +222,7 @@ mod tests {
         let index = Index {
             volumes: vec![b.finish(&Excludes::default(), true)],
             epoch: 1,
+            ..Default::default()
         };
         let names = |text: &str, limit: SizeLimit, filter: Option<&str>| {
             let req = SearchRequest {

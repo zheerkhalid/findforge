@@ -233,6 +233,14 @@ unsafe fn set_tray(window: HWND, on: bool) {
     }
 }
 
+/// The message File Explorer sends when it (re)starts: its tray icons are
+/// gone and have to be added again.
+fn taskbar_created() -> u32 {
+    static MSG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    // SAFETY: a static string.
+    *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) })
+}
+
 unsafe fn tray_menu(window: HWND) {
     let Ok(menu) = CreatePopupMenu() else { return };
     let _ = AppendMenuW(menu, MF_STRING, MENU_SHOW, w!("Show FindForge"));
@@ -590,6 +598,12 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        m if m == taskbar_created() && m != 0 => {
+            if tray_on() {
+                let _ = Shell_NotifyIconW(NIM_ADD, &tray_data(window));
+            }
+            LRESULT(0)
+        }
         WM_HOTKEY if wparam.0 as i32 == QUICK_HOTKEY_ID => {
             popup_requested(PopupRequest::default(), true);
             LRESULT(0)
@@ -791,6 +805,9 @@ impl Desktop {
                             s.window = window.0 as isize;
                         }
                     }
+                    // Also when FindForge runs as administrator.
+                    let _ =
+                        ChangeWindowMessageFilterEx(window, taskbar_created(), MSGFLT_ALLOW, None);
                     let _ = ready_tx.send(window.0 as isize);
                     let mut msg = MSG::default();
                     while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {

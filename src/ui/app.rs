@@ -199,6 +199,7 @@ pub struct App {
     pub(super) filter: Option<String>,
     pub(super) submitted: Option<Submitted>,
     pub(super) submitted_epoch: u64,
+    submitted_layout: u64,
     pub(super) last_submit: Instant,
     pub(super) last_typed: Instant,
     pub(super) history_noted: String,
@@ -210,6 +211,17 @@ pub struct App {
     pub(super) selected: HashSet<Hit>,
     pub(super) cursor: Option<usize>,
     pub(super) anchor: Option<usize>,
+    /// Full paths of the selection, for when hits become void.
+    kept: Kept,
+    /// Enter was pressed in the search box: open the first result as soon
+    /// as the results belong to the text in the box.
+    pub(super) pending_enter: Option<PendingEnter>,
+    /// Where the results are drawn.
+    pub(super) results_area: Rect,
+    /// The settings file could not be read: it is not overwritten.
+    settings_locked: bool,
+    /// The drives as listed on the Settings page, and since when.
+    pub(super) drives_seen: Option<(Instant, Vec<crate::volumes::VolumeInfo>)>,
     pub(super) scroll_to_cursor: bool,
     pub(super) list_view: (f32, f32),
     pub(super) release_pointer: bool,
@@ -343,11 +355,14 @@ impl App {
         // Ctrl+Plus / Ctrl+Minus zoom the results, not the whole window.
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let demo = options.demo;
-        let mut settings = if demo {
-            demo_settings()
+        let (mut settings, loaded) = if demo {
+            (demo_settings(), crate::settings::Loaded::Fine)
         } else {
-            Settings::load(&sys::app_dir())
+            Settings::load_checked(&sys::app_dir())
         };
+        if loaded == crate::settings::Loaded::Damaged {
+            Settings::keep_damaged(&sys::app_dir());
+        }
         if options.light {
             settings.theme = ThemeChoice::Light;
         }
@@ -417,6 +432,7 @@ impl App {
             filter: None,
             submitted: None,
             submitted_epoch: 0,
+            submitted_layout: 0,
             last_submit: Instant::now(),
             last_typed: Instant::now(),
             history_noted: String::new(),
@@ -426,6 +442,11 @@ impl App {
             selected: HashSet::new(),
             cursor: None,
             anchor: None,
+            kept: Kept::default(),
+            pending_enter: None,
+            results_area: Rect::NOTHING,
+            settings_locked: loaded == crate::settings::Loaded::Unreadable,
+            drives_seen: None,
             scroll_to_cursor: false,
             list_view: (0.0, 0.0),
             release_pointer: false,
@@ -491,6 +512,20 @@ impl App {
         };
         if !demo {
             app.engine.track_changes(true);
+        }
+        match loaded {
+            crate::settings::Loaded::Fine => {}
+            crate::settings::Loaded::Damaged => app.toast(
+                format!(
+                    "The settings file was damaged. What could be read was kept; the old file is saved as {}.",
+                    crate::settings::DAMAGED_FILE
+                ),
+                true,
+            ),
+            crate::settings::Loaded::Unreadable => app.toast(
+                "The settings file is in use by another program. Changes to the settings are not saved until FindForge is started again.",
+                true,
+            ),
         }
         app.apply_rating_settings();
         app.apply_view(options.view.as_deref().unwrap_or("search"));
@@ -728,7 +763,7 @@ impl App {
 
     /// Saves the settings (never in demo mode).
     pub(super) fn save_settings(&mut self) {
-        if self.demo {
+        if self.demo || self.settings_locked {
             return;
         }
         if let Err(e) = self.settings.save(&sys::app_dir()) {
@@ -878,9 +913,14 @@ impl App {
             then_by: levels.iter().skip(1).copied().collect(),
         };
         let epoch = self.engine.epoch();
+        let layout = self.engine.layout();
         let changed = self.submitted.as_ref() != Some(&want);
         let mut stale = epoch != self.submitted_epoch;
-        if stale && !changed {
+        // After a rescan the results shown stand for nothing any more:
+        // search again right away, whatever kind of search it is.
+        let void = layout != self.submitted_layout;
+        stale |= void;
+        if stale && !changed && !void {
             if looks_inside_files(&want) {
                 // Reading files is slow: never restart such a search while it
                 // runs, and repeat it rarely (or once the index is complete).
@@ -918,11 +958,13 @@ impl App {
             self.submitted = Some(want);
             self.submitted_busy = self.status.busy;
             self.submitted_epoch = epoch;
+            self.submitted_layout = layout;
             self.last_submit = Instant::now();
         }
         if let Some(r) = self.engine.poll_results() {
             self.take_results(r);
         }
+        self.keep_paths();
         // A search that stays put for a while goes into the history.
         let text = self.search.trim().to_string();
         if !text.is_empty()
@@ -961,6 +1003,13 @@ impl App {
                 .results
                 .as_ref()
                 .is_none_or(|r| r.id != self.next_id || r.provisional)
+    }
+
+    /// The results shown answer the search as it is now.
+    pub(super) fn results_current(&self) -> bool {
+        self.results
+            .as_ref()
+            .is_some_and(|r| r.id == self.next_id && !r.provisional)
     }
 
     /// The search sent last looks inside files (`content:`).
@@ -1006,40 +1055,101 @@ impl App {
         }
     }
 
-    fn take_results(&mut self, r: SearchResults) {
-        // Keep the cursor on the same item if it is still there.
-        let old_cursor_hit = self
-            .cursor
-            .and_then(|c| self.results.as_ref().and_then(|o| o.hits.get(c).copied()));
-        self.cursor = match old_cursor_hit {
-            Some(hit) => {
-                // Look near the old position first, then everywhere.
-                let near = self.cursor.unwrap_or(0);
-                let lo = near.saturating_sub(2000).min(r.hits.len());
-                let hi = (near + 2000).min(r.hits.len());
-                r.hits[lo..hi]
-                    .iter()
-                    .position(|h| *h == hit)
-                    .map(|p| p + lo)
-                    .or_else(|| r.hits.iter().position(|h| *h == hit))
-            }
-            None => None,
+    /// Remembers the paths of the selected items while the hits still stand
+    /// for them.
+    fn keep_paths(&mut self) {
+        let Some(r) = &self.results else { return };
+        if r.layout != self.engine.layout() {
+            return;
+        }
+        let at = |i: Option<usize>| i.and_then(|i| r.hits.get(i).copied());
+        let (cursor, anchor) = (at(self.cursor), at(self.anchor));
+        let few = self.selected.len() <= KEEP_PATHS;
+        // The same for the same items, in whatever order they come.
+        let items = self
+            .selected
+            .iter()
+            .take(if few { KEEP_PATHS } else { 0 })
+            .fold(0u64, |a, h| {
+                use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+                a.wrapping_add(BuildHasherDefault::<DefaultHasher>::default().hash_one(h))
+            });
+        let key = Some((cursor, anchor, self.selected.len(), items, r.epoch));
+        if key == self.kept.key {
+            return;
+        }
+        let mut hits: Vec<Hit> = cursor.into_iter().chain(anchor).collect();
+        if few {
+            hits.extend(self.selected.iter().copied());
+        }
+        let paths: Vec<String> = self
+            .engine
+            .rows(&hits)
+            .into_iter()
+            .map(|r| {
+                if r.exists {
+                    r.full_path()
+                } else {
+                    String::new()
+                }
+            })
+            .collect();
+        if r.layout != self.engine.layout() {
+            return; // Changed just now: keep what is known.
+        }
+        let mut paths = paths.into_iter();
+        self.kept = Kept {
+            key,
+            cursor: cursor.and_then(|_| paths.next()),
+            anchor: anchor.and_then(|_| paths.next()),
+            selected: paths.collect(),
         };
+    }
+
+    fn take_results(&mut self, r: SearchResults) {
+        let same_layout = self.results.as_ref().is_none_or(|o| o.layout == r.layout);
+        if same_layout {
+            // Keep the cursor on the same item if it is still there.
+            let hit_at =
+                |i: Option<usize>| i.and_then(|i| Some((i, *self.results.as_ref()?.hits.get(i)?)));
+            let (cursor, anchor) = (hit_at(self.cursor), hit_at(self.anchor));
+            self.cursor = cursor.and_then(|(near, h)| position_of(&r.hits, h, near));
+            self.anchor = anchor.and_then(|(near, h)| position_of(&r.hits, h, near));
+            keep_present(&mut self.selected, &r.hits);
+        } else {
+            // Hits were numbered anew: find the same files by their paths.
+            let k = std::mem::take(&mut self.kept);
+            let (c, a) = (k.cursor.is_some(), k.anchor.is_some());
+            let paths: Vec<String> = k.cursor.into_iter().chain(k.anchor).collect();
+            let fixed = paths.len();
+            let paths = [paths, k.selected].concat();
+            (self.cursor, self.anchor) = (None, None);
+            self.selected.clear();
+            if !paths.is_empty() {
+                // One path may be wanted for the cursor, the anchor and the
+                // selection: `locate` names the first, so look up by path.
+                let first = |i: usize| paths.iter().position(|p| *p == paths[i]);
+                let found: std::collections::HashMap<usize, usize> = self
+                    .engine
+                    .locate(&r.hits, &paths)
+                    .into_iter()
+                    .map(|(pos, i)| (i, pos))
+                    .collect();
+                let place = |i: usize| first(i).and_then(|f| found.get(&f).copied());
+                if c {
+                    self.cursor = place(0);
+                }
+                if a {
+                    self.anchor = place(c as usize);
+                }
+                self.selected = (fixed..paths.len())
+                    .filter_map(place)
+                    .map(|pos| r.hits[pos])
+                    .collect();
+            }
+        }
         if self.cursor.is_none() {
             self.anchor = None;
-        }
-        if !self.selected.is_empty() {
-            if self.selected.len() <= 50_000 {
-                let present: HashSet<Hit> = r
-                    .hits
-                    .iter()
-                    .copied()
-                    .filter(|h| self.selected.contains(h))
-                    .collect();
-                self.selected = present;
-            } else if self.selected.len() > r.hits.len() {
-                self.selected = r.hits.iter().copied().collect();
-            }
         }
         self.row_cache = RowCache::default();
         self.results = Some(r);
@@ -1135,6 +1245,8 @@ impl App {
             || self.confirm_delete.is_some()
             || self.filter_dialog.is_some()
             || self.bookmark_dialog.is_some()
+            || self.sort_open
+            || self.integration.offer_open
     }
 
     fn handle_close(&mut self, ctx: &egui::Context) {
@@ -2089,9 +2201,14 @@ impl App {
                 self.toast("Rescanning…", false);
             }
         }
+        if escape {
+            self.pending_enter = None;
+        }
         if escape && self.search_has_focus && self.assist_open() && !self.modal_open() {
             // Esc first closes the suggestions.
             self.dismiss_assist();
+        } else if escape && ctx.memory(|m| m.any_popup_open()) {
+            // An open list or the Size popup: egui closes it.
         } else if escape {
             if self.demo_menu.is_some() {
                 self.demo_menu = None;
@@ -2106,6 +2223,10 @@ impl App {
                 self.filter_dialog = None;
             } else if self.bookmark_dialog.is_some() {
                 self.bookmark_dialog = None;
+            } else if self.sort_open {
+                self.sort_open = false;
+            } else if self.integration.offer_open {
+                // Closes itself and notes the answer.
             } else if self.about_open {
                 self.about_open = false;
             } else if self.help_open {
@@ -2497,6 +2618,74 @@ fn demo_settings() -> Settings {
     s
 }
 
+/// Largest selection that is kept (by path) when a drive is scanned again.
+const KEEP_PATHS: usize = 500;
+
+/// What [`App::keep_paths`] compares: cursor and anchor item, how many are
+/// selected and which, and the epoch of the results (a rename changes paths).
+type KeptKey = (Option<Hit>, Option<Hit>, usize, u64, u64);
+
+/// The selection by path; see [`App::keep_paths`].
+#[derive(Default)]
+struct Kept {
+    key: Option<KeptKey>,
+    cursor: Option<String>,
+    anchor: Option<String>,
+    selected: Vec<String>,
+}
+
+/// Enter pressed while the results may still belong to an earlier text.
+pub(super) struct PendingEnter {
+    pub at: Instant,
+    /// The text of the box after the key press (known one frame later).
+    pub text: Option<String>,
+    pub modifiers: egui::Modifiers,
+}
+
+impl PendingEnter {
+    pub fn new(modifiers: egui::Modifiers) -> PendingEnter {
+        PendingEnter {
+            at: Instant::now(),
+            text: None,
+            modifiers,
+        }
+    }
+
+    /// Whether the key press still counts: not for long, and not after more
+    /// was typed.
+    pub fn holds(&mut self, text: &str) -> bool {
+        let same = self.text.get_or_insert_with(|| text.to_string()) == text;
+        same && self.at.elapsed() < Duration::from_secs(3)
+    }
+}
+
+/// Where `hit` is in `hits`, looking around `near` first.
+pub(super) fn position_of(hits: &[Hit], hit: Hit, near: usize) -> Option<usize> {
+    let lo = near.saturating_sub(2000).min(hits.len());
+    let hi = near.saturating_add(2000).min(hits.len());
+    hits[lo..hi]
+        .iter()
+        .position(|h| *h == hit)
+        .map(|p| p + lo)
+        .or_else(|| hits.iter().position(|h| *h == hit))
+}
+
+/// Takes items out of the selection that are not in the list any more.
+fn keep_present(selected: &mut HashSet<Hit>, hits: &[Hit]) {
+    use rayon::prelude::*;
+    if selected.is_empty() {
+        return;
+    }
+    let present: Vec<Hit> = hits
+        .par_iter()
+        .copied()
+        .filter(|h| selected.contains(h))
+        .collect();
+    if present.len() != selected.len() {
+        *selected = present.into_iter().collect();
+    }
+}
+
 /// What a demo screenshot wants selected once results are in.
 pub(super) enum DemoSelect {
     Rows(Vec<usize>),
@@ -2612,5 +2801,51 @@ impl eframe::App for App {
         self.save_window();
         self.desktop = None;
         self.engine.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hits(slots: std::ops::Range<u32>) -> Vec<Hit> {
+        slots
+            .map(|slot| Hit {
+                vol: 0,
+                slot,
+                gen: 0,
+            })
+            .collect()
+    }
+
+    /// 1.4 bug: with more than 50 000 items selected, a new search that found
+    /// fewer selected everything it found, so Del meant files never chosen.
+    #[test]
+    fn a_large_selection_never_grows_onto_other_files() {
+        let mut selected: HashSet<Hit> = hits(0..60_000).into_iter().collect();
+        keep_present(&mut selected, &hits(59_990..60_050));
+        let mut left: Vec<u32> = selected.iter().map(|h| h.slot).collect();
+        left.sort();
+        assert_eq!(left, (59_990..60_000).collect::<Vec<u32>>());
+        keep_present(&mut selected, &hits(0..5));
+        assert!(selected.is_empty());
+    }
+
+    #[test]
+    fn items_are_found_near_and_far() {
+        let list = hits(0..10_000);
+        assert_eq!(position_of(&list, list[9_000], 10), Some(9_000));
+        assert_eq!(position_of(&list, list[3], usize::MAX), Some(3));
+        assert_eq!(position_of(&list[..5], list[7], 3), None);
+        assert_eq!(position_of(&[], list[7], 3), None);
+    }
+
+    #[test]
+    fn enter_counts_until_more_is_typed() {
+        let mut e = PendingEnter::new(egui::Modifiers::NONE);
+        assert!(e.holds("report") && e.holds("report"));
+        assert!(!e.holds("reports"));
+        e.at = Instant::now() - Duration::from_secs(4);
+        assert!(!e.holds("report"));
     }
 }

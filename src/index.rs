@@ -93,7 +93,8 @@ pub struct Entry {
     pub flags: u16,
     /// Index into the volume's extension table; 0 = no extension.
     pub ext: u16,
-    pub spare: u16,
+    /// Tells apart the files that used this slot one after another; see [`Hit`].
+    pub gen: u16,
 }
 
 const ENTRY_SIZE: usize = std::mem::size_of::<Entry>();
@@ -280,6 +281,8 @@ pub struct VolumeStore {
     live: usize,
     /// Bytes of the name pool that no entry uses any more.
     wasted: usize,
+    /// Generation of slots used for the first time (see [`Hit`]).
+    gen: u16,
 }
 
 /// File id (record number) -> slot. Dense for whole volumes, where record
@@ -443,6 +446,7 @@ impl VolumeStore {
             ext_lookup: HashMap::new(),
             live: 0,
             wasted: 0,
+            gen: 0,
         };
         let root = s.meta.root.clone();
         s.push_raw(&root, NONE, flags::DIR | flags::ROOT, Meta::default());
@@ -676,11 +680,14 @@ impl VolumeStore {
             name_len,
             flags: fl,
             ext,
-            spare: 0,
+            gen: self.gen,
         };
         self.live += 1;
         if let Some(slot) = self.free.pop() {
-            self.entries[slot as usize] = e;
+            // Another file now: results that still name the old one must not
+            // act on this one.
+            let gen = self.entries[slot as usize].gen.wrapping_add(1);
+            self.entries[slot as usize] = Entry { gen, ..e };
             slot
         } else {
             grow_gently(&mut self.entries, 1);
@@ -728,6 +735,27 @@ impl VolumeStore {
             self.pending_free.push(slot);
         } else {
             self.free.push(slot);
+        }
+    }
+
+    /// Gives every slot a new generation, so that hits from before no longer
+    /// resolve. Needed whenever slot numbers change their meaning.
+    pub fn restamp(&mut self) {
+        // Far apart, so that reusing a slot some times never reaches the
+        // next generation (a store that was never stamped starts at 0).
+        const STEP: u16 = 251;
+        static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(STEP);
+        self.gen = NEXT.fetch_add(STEP, std::sync::atomic::Ordering::Relaxed);
+        for e in &mut self.entries {
+            e.gen = self.gen;
+        }
+    }
+
+    /// Gives an entry another name in the same folder.
+    pub fn rename_slot(&mut self, slot: u32, name: &str) {
+        let live = self.entries.get(slot as usize).is_some_and(|e| e.is_live());
+        if live && slot != 0 && !name.is_empty() {
+            self.set_name(slot, name);
         }
     }
 
@@ -1008,7 +1036,8 @@ impl VolumeStore {
     }
 
     /// Rebuilds the store without free slots and unused name bytes. Slot
-    /// numbers change, so earlier search results become meaningless.
+    /// numbers change, so earlier search results become meaningless (see
+    /// [`VolumeStore::restamp`]).
     pub fn compact(&mut self) {
         self.sweep_orphans();
         let n = self.entries.len();
@@ -1265,6 +1294,7 @@ impl VolumeStore {
             exts,
             ext_lookup,
             live,
+            gen: 0,
         };
         // Parents must be live folders and must not form cycles: one sweep
         // settles both (it removes whatever does not reach the root).
@@ -1508,10 +1538,16 @@ impl VolumeBuilder {
 }
 
 /// A search result: a slot of a volume.
+///
+/// Slots are reused after a file is deleted and are numbered anew after a
+/// rescan. `gen` is the generation the slot had when the hit was made: a hit
+/// whose slot holds another file by now resolves to nothing instead of to the
+/// wrong file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Hit {
     pub vol: u16,
     pub slot: u32,
+    pub gen: u16,
 }
 
 /// Everything that is indexed.
@@ -1520,9 +1556,20 @@ pub struct Index {
     pub volumes: Vec<VolumeStore>,
     /// Bumped by the engine on every change; results from an older epoch may be stale.
     pub epoch: u64,
+    /// Bumped when slots or volumes are numbered anew: every hit from before
+    /// is void and has to be searched again.
+    pub layout: u64,
 }
 
 impl Index {
+    /// The volume a hit lives in, if the hit still stands for the same entry.
+    fn volume_of(&self, hit: Hit) -> Option<&VolumeStore> {
+        let vol = self.volumes.get(hit.vol as usize)?;
+        vol.entry(hit.slot)
+            .is_some_and(|e| e.is_live() && e.gen == hit.gen)
+            .then_some(vol)
+    }
+
     /// Live entries over all volumes (roots not counted).
     pub fn total(&self) -> usize {
         self.volumes
@@ -1536,33 +1583,25 @@ impl Index {
     }
 
     pub fn entry(&self, hit: Hit) -> Option<&Entry> {
-        self.volumes
-            .get(hit.vol as usize)?
-            .entry(hit.slot)
-            .filter(|e| e.is_live())
+        self.volume_of(hit)?.entry(hit.slot)
     }
 
     pub fn name(&self, hit: Hit) -> &str {
-        self.volumes
-            .get(hit.vol as usize)
-            .map(|v| v.name(hit.slot))
-            .unwrap_or("")
+        self.volume_of(hit).map(|v| v.name(hit.slot)).unwrap_or("")
     }
 
     /// Full path of a hit ("" if it no longer exists).
     pub fn path(&self, hit: Hit) -> String {
-        match self.volumes.get(hit.vol as usize) {
-            Some(v) if self.entry(hit).is_some() => v.path(hit.slot),
-            _ => String::new(),
-        }
+        self.volume_of(hit)
+            .map(|v| v.path(hit.slot))
+            .unwrap_or_default()
     }
 
     /// Path of the folder containing a hit.
     pub fn parent_path(&self, hit: Hit) -> String {
-        match self.volumes.get(hit.vol as usize) {
-            Some(v) if self.entry(hit).is_some() => v.parent_path(hit.slot),
-            _ => String::new(),
-        }
+        self.volume_of(hit)
+            .map(|v| v.parent_path(hit.slot))
+            .unwrap_or_default()
     }
 
     /// Finds the hit for a full path, if indexed.
@@ -1570,6 +1609,7 @@ impl Index {
         self.volumes.iter().enumerate().find_map(|(i, v)| {
             v.resolve_path(path).map(|slot| Hit {
                 vol: i as u16,
+                gen: v.entry(slot).map(|e| e.gen).unwrap_or(0),
                 slot,
             })
         })
@@ -2108,6 +2148,7 @@ mod tests {
         let idx = Index {
             volumes: vec![sample()],
             epoch: 0,
+            ..Default::default()
         };
         assert_eq!(idx.total(), 7);
         let hit = idx.find_path("C:\\Music\\song.mp3").unwrap();
@@ -2115,6 +2156,38 @@ mod tests {
         assert_eq!(idx.path(hit), "C:\\Music\\song.MP3");
         assert_eq!(idx.parent_path(hit), "C:\\Music");
         assert!(idx.memory_bytes() > 0);
-        assert!(idx.entry(Hit { vol: 3, slot: 0 }).is_none());
+        assert!(idx.entry(Hit { vol: 3, ..hit }).is_none());
+    }
+
+    /// A result must never turn into another file: neither when the slot of
+    /// a deleted file is used again, nor when slots are numbered anew.
+    #[test]
+    fn stale_hits_resolve_to_nothing() {
+        let mut idx = Index {
+            volumes: vec![sample()],
+            ..Default::default()
+        };
+        let song = idx.find_path("C:\\Music\\song.mp3").unwrap();
+        let music = idx.find_path("C:\\Music").unwrap();
+        idx.volumes[0].remove_slot(song.slot);
+        assert_eq!(idx.path(song), "");
+        let slot = idx.volumes[0].push_raw("letter.doc", music.slot, 0, Meta::default());
+        assert_eq!(slot, song.slot, "the slot is used again");
+        assert!(idx.entry(song).is_none());
+        assert_eq!((idx.name(song), idx.path(song)), ("", String::new()));
+        let letter = idx.find_path("C:\\Music\\letter.doc").unwrap();
+        assert_eq!(idx.path(letter), "C:\\Music\\letter.doc");
+        // Tidied up: the slots are numbered anew.
+        idx.volumes[0].compact();
+        idx.volumes[0].restamp();
+        for h in [letter, music, song] {
+            assert_eq!(idx.path(h), "");
+        }
+        assert!(idx.find_path("C:\\Music\\letter.doc").is_some());
+        // Another store in its place (a rescan) does not answer either.
+        let before = idx.find_path("C:\\Music").unwrap();
+        idx.volumes[0] = sample();
+        idx.volumes[0].restamp();
+        assert_eq!(idx.path(before), "");
     }
 }

@@ -586,6 +586,7 @@ pub fn index(now: u32) -> Index {
             build_d(now).finish(&none, true),
         ],
         epoch: 1,
+        ..Default::default()
     }
 }
 
@@ -636,6 +637,7 @@ pub fn synthetic(entries: usize) -> Index {
     Index {
         volumes: vec![b.finish(&Excludes::default(), true)],
         epoch: 1,
+        ..Default::default()
     }
 }
 

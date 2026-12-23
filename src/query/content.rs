@@ -293,6 +293,7 @@ mod tests {
         let index = Index {
             volumes: vec![store],
             epoch: 1,
+            ..Default::default()
         };
         let run = |text: &str| {
             let q = parse(text, None, &SearchOptions::default(), NOW).unwrap();

@@ -231,6 +231,7 @@ fn ratings_are_written_read_searched_and_sorted() {
     let index = Index {
         volumes: vec![store],
         epoch: 1,
+        ..Default::default()
     };
     let fresh = Ratings::files(None);
     let run = |text: &str| {
@@ -355,6 +356,7 @@ fn a_changed_file_is_read_again() {
         data_dir: None,
         elevated: false,
         refresh_loaded: true,
+        follow_drives: None,
     };
     let engine = Engine::start(config, Box::new(|| {}));
     let wait = |what: &str, ok: &dyn Fn() -> bool| {
@@ -439,6 +441,7 @@ fn bench_ratings() {
     let index = Index {
         volumes: vec![store],
         epoch: 1,
+        ..Default::default()
     };
     let r = Ratings::files(None);
     let time = |label: &str, text: &str, sort: SortKey| {

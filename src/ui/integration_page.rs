@@ -380,8 +380,8 @@ impl App {
                             if switch(ui, &mut self.settings.hotkey_enabled) {
                                 desktop_changed = true;
                             }
-                            let valid = desktop::parse_hotkey(&self.hotkey_text).is_some();
                             let resp = small_field(ui, &mut self.hotkey_text, "Ctrl+Alt+F", 120.0);
+                            let valid = desktop::parse_hotkey(&self.hotkey_text).is_some();
                             if resp.changed() && valid {
                                 self.settings.hotkey = self.hotkey_text.trim().to_string();
                                 desktop_changed = true;

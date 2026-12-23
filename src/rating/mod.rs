@@ -822,7 +822,7 @@ pub fn rating_job(ratings: &Ratings, index: &Index, hits: &[Hit]) -> RatingJob {
             let Some(vol) = index.volumes.get(h.vol as usize) else {
                 return none;
             };
-            let Some(e) = vol.entry(h.slot).filter(|e| e.is_live() && !e.is_dir()) else {
+            let Some(e) = index.entry(*h).filter(|e| !e.is_dir()) else {
                 return none;
             };
             if !ratings.entry_ok(vol, e, &tables[h.vol as usize]) {

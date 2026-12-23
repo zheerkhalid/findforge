@@ -1083,7 +1083,7 @@ impl App {
     }
 
     /// `(root, label, file system, removable)` of every drive worth listing.
-    fn drive_list(&self) -> Vec<(String, String, String, bool)> {
+    fn drive_list(&mut self) -> Vec<(String, String, String, bool)> {
         if self.demo {
             return vec![
                 ("C:".into(), "System".into(), "NTFS".into(), false),
@@ -1091,14 +1091,14 @@ impl App {
                 ("E:".into(), "Camera card".into(), "exFAT".into(), true),
             ];
         }
-        volumes::list()
-            .into_iter()
-            .filter(|v| {
-                matches!(
-                    v.kind,
-                    volumes::DriveKind::Fixed | volumes::DriveKind::Removable
-                )
-            })
+        // Asked every few seconds, not on every frame: a drive that has to
+        // spin up first would make the page stutter.
+        let fresh = |t: &std::time::Instant| t.elapsed() < std::time::Duration::from_secs(3);
+        if !self.drives_seen.as_ref().is_some_and(|(t, _)| fresh(t)) {
+            self.drives_seen = Some((std::time::Instant::now(), volumes::list()));
+        }
+        let drives = self.drives_seen.iter().flat_map(|(_, d)| d.iter().cloned());
+        drives
             .map(|v| {
                 (
                     v.root,

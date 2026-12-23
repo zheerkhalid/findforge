@@ -133,8 +133,8 @@ impl App {
                     return;
                 }
                 match shell::rename(&d.path, &d.text) {
-                    Ok(_) => {
-                        self.engine.note_removed(&d.path);
+                    Ok(new) => {
+                        self.engine.note_renamed(&d.path, &new);
                         self.toast(format!("Renamed to {}.", d.text), false);
                     }
                     Err(e) => {

@@ -3,6 +3,31 @@
 All notable changes to FindForge are listed here, newest first.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [1.5.0] - 2026-12-23
+
+### Added
+
+- **Drives are noticed as they come and go.** A USB drive that you plug in while FindForge is running is indexed within a few seconds (when removable drives are switched on in Settings), and the files of a drive you unplug leave the results. Before, this took a restart.
+- **Your selection survives a rescan.** When a drive is scanned again, the selected files (up to 500) and the focused file are found again by their path.
+
+### Fixed
+
+- **An action could reach the wrong file.** After a drive was scanned again, or after a file was deleted and a new one took its place in the index, a selection made before could stand for other files for a moment, so Delete, Rename or Open could act on a file you had not chosen. A result now belongs to one file for good: if that file is gone, nothing happens.
+- With more than 50,000 files selected, a new search with fewer results selected all of those results. Now only files that were selected before stay selected.
+- **Delete could remove files for good without asking** on drives that have no Recycle Bin (network folders, many USB drives) or for files too large for it. Windows now asks first.
+- **Settings are no longer lost when their file is damaged.** Everything that can still be read (bookmarks and filters included) is kept, the damaged file is saved as `settings.damaged.json`, and FindForge says so. Settings are also written in one step, so a crash or a full disk cannot leave half a file.
+- **Enter pressed right after typing** opened the first result of the previous search. It now waits for the results of what you typed, in the main window and in the quick search popup.
+- Del, Enter, the arrow keys and Ctrl+A acted on the results while you were typing in the Size box or had the Sort dialog open. Esc now closes these first and leaves the search alone.
+- A new main-window hotkey typed in Settings was not taken over when the text was not a valid hotkey for a moment while typing.
+- The preview pane downloaded OneDrive files that are kept online only. It now shows a cached thumbnail or a note instead.
+- Cancelling a delete in the Explorer menu hid the file from the results on drives without live updates. Renaming on such drives now shows the new name at once.
+- “Remember this limit” (Size) was switched off when the limit was removed with ✕.
+- The tray icon comes back after File Explorer restarts.
+- Quick search popup: Ctrl+Shift+Tab goes back a tab instead of forward, and Rename, which did nothing there, is no longer offered in its right-click menu.
+- A folder that lies inside another indexed folder was indexed twice when it had been added first.
+- An old “the last rescan failed” note stayed on the Index page after a later scan had worked.
+- A network or DVD drive that does not answer no longer holds up FindForge, and a failed export no longer destroys the older file of the same name.
+
 ## [1.4.0] - 2026-12-21
 
 ### Added

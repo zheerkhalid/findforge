@@ -77,6 +77,29 @@ pub fn export(
     format: Format,
     utc_offset_secs: i32,
 ) -> Result<usize, String> {
+    // Written beside the target and put in place when complete, so that an
+    // older export is not lost to a full disk.
+    let mut part = path.as_os_str().to_owned();
+    part.push(".part");
+    let part = std::path::PathBuf::from(part);
+    let done = write_file(engine, hits, &part, format, utc_offset_secs).and_then(|n| {
+        std::fs::rename(&part, path)
+            .map(|()| n)
+            .map_err(|e| format!("Could not write the file: {e}"))
+    });
+    if done.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    done
+}
+
+fn write_file(
+    engine: &Engine,
+    hits: &[Hit],
+    path: &Path,
+    format: Format,
+    utc_offset_secs: i32,
+) -> Result<usize, String> {
     let file =
         std::fs::File::create(path).map_err(|e| format!("Could not create the file: {e}"))?;
     let mut out = std::io::BufWriter::new(file);

@@ -317,26 +317,119 @@ where
     Ok(serde_json::from_value(v).unwrap_or_default())
 }
 
+const FILE: &str = "settings.json";
+/// Where a damaged settings file is kept.
+pub const DAMAGED_FILE: &str = "settings.damaged.json";
+
+/// How loading the settings went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Loaded {
+    Fine,
+    /// The file made no sense, at least in part.
+    Damaged,
+    /// The file is there but could not be opened.
+    Unreadable,
+}
+
+/// The settings of a file that does not load as a whole: every value that is
+/// understood, list items one by one, and defaults for the rest.
+fn salvage(text: &str) -> Settings {
+    use serde_json::Value;
+    let Ok(Value::Object(found)) = serde_json::from_str::<Value>(text) else {
+        return Settings::default();
+    };
+    let Ok(Value::Object(mut good)) = serde_json::to_value(Settings::default()) else {
+        return Settings::default();
+    };
+    let understood = |all: &serde_json::Map<String, Value>| {
+        serde_json::from_value::<Settings>(Value::Object(all.clone())).is_ok()
+    };
+    for (key, value) in found {
+        let Some(default) = good.insert(key.clone(), value.clone()) else {
+            good.remove(&key); // Not a setting (any more).
+            continue;
+        };
+        if understood(&good) {
+            continue;
+        }
+        good.insert(key.clone(), default);
+        if let Value::Array(items) = value {
+            let kept: Vec<Value> = items
+                .into_iter()
+                .filter(|item| {
+                    let mut one = good.clone();
+                    one.insert(key.clone(), Value::Array(vec![item.clone()]));
+                    understood(&one)
+                })
+                .collect();
+            good.insert(key, Value::Array(kept));
+        }
+    }
+    serde_json::from_value(Value::Object(good)).unwrap_or_default()
+}
+
 fn defaults_has(id: &str) -> bool {
     default_columns().iter().any(|c| c.id == id)
 }
 
 impl Settings {
     pub fn load(dir: &Path) -> Settings {
-        let mut s: Settings = std::fs::read_to_string(dir.join("settings.json"))
-            .ok()
-            // Tolerate a byte order mark (some editors add one).
-            .and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok())
-            .unwrap_or_default();
+        Settings::load_checked(dir).0
+    }
+
+    /// Loads the settings and says what was wrong with the file. Of a
+    /// damaged file, every setting that still makes sense is kept.
+    pub fn load_checked(dir: &Path) -> (Settings, Loaded) {
+        let mut tries = 0;
+        let bytes = loop {
+            match std::fs::read(dir.join(FILE)) {
+                Ok(b) => break b,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return (Settings::default(), Loaded::Fine)
+                }
+                // Another program (a backup, a virus scanner) has it open.
+                Err(_) if tries < 10 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(_) => return (Settings::default(), Loaded::Unreadable),
+            }
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        // Tolerate a byte order mark (some editors add one).
+        let text = text.trim_start_matches('\u{feff}');
+        let (mut s, loaded) = match serde_json::from_str(text) {
+            Ok(s) => (s, Loaded::Fine),
+            Err(_) => (salvage(text), Loaded::Damaged),
+        };
         s.repair();
-        s
+        (s, loaded)
+    }
+
+    /// Puts a copy of a damaged settings file aside, before it is
+    /// overwritten.
+    pub fn keep_damaged(dir: &Path) {
+        let _ = std::fs::copy(dir.join(FILE), dir.join(DAMAGED_FILE));
     }
 
     pub fn save(&self, dir: &Path) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(dir.join("settings.json"), json)
-            .map_err(|e| format!("Could not save settings: {e}"))
+        // Written beside it and then put in place, so that a crash or a full
+        // disk never leaves half a file.
+        let part = dir.join("settings.json.part");
+        let write = || -> std::io::Result<()> {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&part)?;
+            f.write_all(json.as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&part, dir.join(FILE))
+        };
+        write().map_err(|e| {
+            let _ = std::fs::remove_file(&part);
+            format!("Could not save settings: {e}")
+        })
     }
 
     /// Makes loaded settings usable: every known column present exactly once.
@@ -381,9 +474,6 @@ impl Settings {
         });
         self.sort_then
             .truncate(crate::query::MAX_SORT_LEVELS.saturating_sub(1));
-        if self.size_limit.is_some_and(|l| !l.is_active()) {
-            self.size_limit = None;
-        }
         // A size that makes no sense (hand-edited file, odd display) is forgotten.
         self.window_size = self
             .window_size
@@ -523,10 +613,51 @@ mod tests {
                 ascending: false
             }]
         );
-        assert_eq!(loaded.size_limit, None);
+        // "Remember this limit" stays on while no limit is set.
+        assert_eq!(loaded.size_limit, Some(Default::default()));
         assert!(loaded.show_thumbnails);
         std::fs::write(dir.join("settings.json"), "{{{").unwrap();
         assert_eq!(Settings::load(&dir), Settings::default());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// One bad value used to reset every setting, bookmarks included, and
+    /// the next save made that final.
+    #[test]
+    fn a_damaged_file_loses_only_what_is_damaged() {
+        let dir =
+            std::env::temp_dir().join(format!("findforge-damaged-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(Settings::load_checked(&dir).1, Loaded::Fine);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.json");
+        let text = r#"{"theme":"Purple","regex":true,"rescan_minutes":"soon","history":["a",5,"b"],
+            "bookmarks":[{"name":"Big","query":"size:>1gb","filter":null},{"name":7}],"unknown":1}"#;
+        std::fs::write(&file, text).unwrap();
+        let (s, loaded) = Settings::load_checked(&dir);
+        assert_eq!(loaded, Loaded::Damaged);
+        assert!(s.regex);
+        assert_eq!(s.theme, Settings::default().theme);
+        assert_eq!(s.rescan_minutes, Settings::default().rescan_minutes);
+        assert_eq!(s.history, ["a", "b"]);
+        assert_eq!(s.bookmarks.len(), 1);
+        assert_eq!(s.bookmarks[0].name, "Big");
+        // The damaged file is kept aside when the settings are saved again.
+        Settings::keep_damaged(&dir);
+        s.save(&dir).unwrap();
+        assert_eq!(Settings::load_checked(&dir), (s, Loaded::Fine));
+        assert_eq!(
+            std::fs::read_to_string(dir.join(DAMAGED_FILE)).unwrap(),
+            text
+        );
+        assert!(!dir.join("settings.json.part").exists());
+        // Cut off in the middle: nothing to keep, but noticed.
+        std::fs::write(&file, &text[..40]).unwrap();
+        assert_eq!(Settings::load_checked(&dir).1, Loaded::Damaged);
+        // There, but not readable as a file.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert_eq!(Settings::load_checked(&dir).1, Loaded::Unreadable);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -134,6 +134,7 @@ fn ratings_in(base: &Path, log: &mut Vec<String>) -> Result<(), String> {
     let index = crate::index::Index {
         volumes: vec![store],
         epoch: 1,
+        ..Default::default()
     };
     let fresh = Ratings::files(None);
     let find = |text: &str| {
@@ -196,6 +197,7 @@ fn run_in(base: &Path, log: &mut Vec<String>) -> Result<(), String> {
         data_dir: Some(data.clone()),
         elevated: false,
         refresh_loaded: true,
+        follow_drives: None,
     };
     let engine = Engine::start(config.clone(), Box::new(|| {}));
     wait_ready(&engine)?;
@@ -339,8 +341,8 @@ fn run_in(base: &Path, log: &mut Vec<String>) -> Result<(), String> {
     if shell::rename(&old, "bad/name").is_ok() {
         return Err("an invalid file name was accepted".into());
     }
-    shell::rename(&old, "notes renamed.txt")?;
-    engine.note_removed(&old);
+    let new = shell::rename(&old, "notes renamed.txt")?;
+    engine.note_renamed(&old, &new);
     settle("the in-app rename to show", "\"notes renamed\"", 1)?;
     log.push("ok  rename action (and an invalid name is refused)".into());
 
@@ -477,6 +479,7 @@ pub fn bench(drive: Option<&str>) -> i32 {
             data_dir: None,
             elevated,
             refresh_loaded: true,
+            follow_drives: None,
         },
         Box::new(|| {}),
     );

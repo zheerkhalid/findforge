@@ -277,7 +277,8 @@ impl App {
     pub(super) fn set_size_limit(&mut self, limit: SizeLimit) {
         self.size_limit = limit;
         if self.settings.size_limit.is_some() {
-            self.settings.size_limit = limit.is_active().then_some(limit);
+            // Removing the limit keeps "Remember" on for the next one.
+            self.settings.size_limit = Some(limit);
             self.save_settings();
         }
     }
@@ -406,12 +407,7 @@ impl App {
                 )
                 .changed()
                 {
-                    self.settings.size_limit =
-                        (remember && self.size_limit.is_active()).then_some(self.size_limit);
-                    if remember && !self.size_limit.is_active() {
-                        // Remembered once a limit is set.
-                        self.settings.size_limit = Some(SizeLimit::default());
-                    }
+                    self.settings.size_limit = remember.then_some(self.size_limit);
                     self.save_settings();
                 }
                 if edited {
@@ -452,12 +448,7 @@ impl App {
             },
         );
         if let Some(l) = apply {
-            let remembered = self.settings.size_limit.is_some();
-            self.size_limit = l;
-            if remembered {
-                self.settings.size_limit = Some(l);
-                self.save_settings();
-            }
+            self.set_size_limit(l);
             if close {
                 self.size_edit = edit_from(&l);
             }

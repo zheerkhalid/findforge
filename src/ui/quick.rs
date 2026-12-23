@@ -68,8 +68,13 @@ pub(super) struct Quick {
     next_id: u64,
     sent: Option<Sent>,
     sent_epoch: u64,
+    sent_layout: u64,
     last_sent: Instant,
     pub cursor: usize,
+    /// The file the cursor is on (to stay on it when the list changes).
+    on: Option<(crate::index::Hit, String)>,
+    /// Enter waits for the results of the text in the box.
+    pending_enter: Option<super::app::PendingEnter>,
     scroll_to_cursor: bool,
     focus: bool,
     was_focused: bool,
@@ -98,8 +103,11 @@ impl Default for Quick {
             next_id: 0,
             sent: None,
             sent_epoch: 0,
+            sent_layout: 0,
             last_sent: Instant::now(),
             cursor: 0,
+            on: None,
+            pending_enter: None,
             scroll_to_cursor: false,
             focus: false,
             was_focused: false,
@@ -280,10 +288,12 @@ impl App {
             text: self.quick.text.trim().to_string(),
             filter: self.quick.filter(),
         };
-        let epoch = self.engine.epoch();
+        let (epoch, layout) = (self.engine.epoch(), self.engine.layout());
         let changed = self.quick.sent.as_ref() != Some(&want);
-        let stale = epoch != self.quick.sent_epoch
-            && self.quick.last_sent.elapsed() > Duration::from_millis(1000);
+        // (After a rescan the rows stand for nothing any more: at once.)
+        let stale = layout != self.quick.sent_layout
+            || epoch != self.quick.sent_epoch
+                && self.quick.last_sent.elapsed() > Duration::from_millis(1000);
         if changed || stale {
             let levels: Vec<query::SortLevel> = self
                 .sort_levels()
@@ -303,10 +313,12 @@ impl App {
             });
             if changed {
                 self.quick.cursor = 0;
+                self.quick.on = None;
                 self.quick.scroll_to_cursor = true;
             }
             self.quick.sent = Some(want);
             self.quick.sent_epoch = epoch;
+            self.quick.sent_layout = layout;
             self.quick.last_sent = Instant::now();
         } else if epoch != self.quick.sent_epoch {
             ctx.request_repaint_after(Duration::from_millis(1000));
@@ -314,11 +326,33 @@ impl App {
         if let Some(r) = self.engine.poll_quick() {
             if r.id == self.quick.next_id || !r.provisional {
                 let n = r.hits.len();
+                // The list changed under the cursor: stay on the same file.
+                if let Some((hit, path)) =
+                    self.quick.on.take().filter(|_| r.id == self.quick.next_id)
+                {
+                    let near = self.quick.cursor;
+                    let at = super::app::position_of(&r.hits, hit, near).or_else(|| {
+                        let found = self.engine.locate(&r.hits, &[path]);
+                        found.first().map(|(pos, _)| *pos)
+                    });
+                    self.quick.cursor = at.unwrap_or(near);
+                }
                 self.quick.results = Some(r);
                 self.quick.rows = (u64::MAX, 0, Vec::new());
                 if self.quick.cursor >= n {
                     self.quick.cursor = n.saturating_sub(1);
                 }
+            }
+        }
+        let hit = self
+            .quick
+            .results
+            .as_ref()
+            .and_then(|r| r.hits.get(self.quick.cursor).copied());
+        if self.quick.on.as_ref().map(|o| o.0) != hit {
+            let path = hit.and_then(|h| self.engine.paths(&[h]).pop());
+            if let (Some(h), Some(p)) = (hit, path) {
+                self.quick.on = Some((h, p));
             }
         }
     }
@@ -397,7 +431,8 @@ impl App {
             );
             return;
         }
-        let result = shell::context_menu(self.hwnd, std::slice::from_ref(&path), false, true);
+        let result =
+            shell::context_menu(self.hwnd, std::slice::from_ref(&path), false, true, false);
         self.release_pointer = true;
         match result {
             Ok(shell::MenuChoice::ShowInFolder) => self.quick_reveal(ctx, index),
@@ -469,8 +504,7 @@ impl App {
             pgdn,
             home,
             end,
-            next_tab,
-            prev_tab,
+            [next_tab, prev_tab],
             number,
         ) = ctx.input_mut(|i| {
             let ctrl = egui::Modifiers::CTRL;
@@ -504,8 +538,11 @@ impl App {
                 i.consume_key(egui::Modifiers::NONE, Key::PageDown),
                 i.consume_key(ctrl, Key::Home),
                 i.consume_key(ctrl, Key::End),
-                i.consume_key(ctrl, Key::Tab),
-                i.consume_key(ctrl_shift, Key::Tab),
+                {
+                    // Shift first: Ctrl+Tab also matches with Shift held.
+                    let back = i.consume_key(ctrl_shift, Key::Tab);
+                    [i.consume_key(ctrl, Key::Tab), back]
+                },
                 number,
             )
         });
@@ -547,9 +584,26 @@ impl App {
             self.quick_reveal(ctx, self.quick.cursor);
             return;
         }
-        if n > 0 && enter {
-            self.quick_open(ctx, self.quick.cursor);
-            return;
+        if enter {
+            self.quick.pending_enter = Some(super::app::PendingEnter::new(egui::Modifiers::NONE));
+            ctx.request_repaint();
+        } else if let Some(mut e) = self.quick.pending_enter.take() {
+            // The results may still be those of the text before the last key.
+            if e.holds(&self.quick.text) {
+                let ready = self
+                    .quick
+                    .results
+                    .as_ref()
+                    .is_some_and(|r| r.id == self.quick.next_id && !r.provisional);
+                if ready && n > 0 {
+                    self.quick_open(ctx, self.quick.cursor);
+                    return;
+                }
+                if !ready {
+                    self.quick.pending_enter = Some(e);
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                }
+            }
         }
 
         let p = pal_ctx(ctx);

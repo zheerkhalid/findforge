@@ -89,6 +89,7 @@ fn sample() -> Index {
             d.finish(&Excludes::default(), false),
         ],
         epoch: 1,
+        ..Default::default()
     }
 }
 

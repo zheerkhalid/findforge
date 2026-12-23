@@ -53,6 +53,24 @@ pub struct EngineConfig {
     /// change journal. False = use saved indexes as they are (quick command
     /// line searches).
     pub refresh_loaded: bool,
+    /// Works the roots out again when drives come and go; `None` = the roots
+    /// are fixed.
+    pub follow_drives: Option<RootSource>,
+}
+
+/// See [`EngineConfig::follow_drives`].
+#[derive(Clone)]
+pub struct RootSource {
+    /// The drive letters present ([`volumes::mask`]): when it changes, the
+    /// roots are worked out again.
+    pub drives: fn() -> u32,
+    pub roots: Arc<dyn Fn() -> Vec<RootSpec> + Send + Sync>,
+}
+
+impl std::fmt::Debug for RootSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RootSource")
+    }
 }
 
 /// Works out what to index from the settings and the drives present.
@@ -78,11 +96,16 @@ pub fn roots_from_settings(s: &Settings) -> Vec<RootSpec> {
             });
         }
     }
-    for f in &s.folders {
-        let folder = f.trim().trim_end_matches('\\').to_string();
-        if folder.is_empty() {
-            continue;
-        }
+    // Shorter paths first: a folder inside another listed one is covered by
+    // it, in whatever order the two were added.
+    let mut folders: Vec<String> = s
+        .folders
+        .iter()
+        .map(|f| f.trim().trim_end_matches('\\').to_string())
+        .filter(|f| !f.is_empty())
+        .collect();
+    folders.sort_by_key(|f| f.len());
+    for folder in folders {
         let lower = folder.to_lowercase();
         let covered = roots.iter().any(|r| {
             let root = r.root.to_lowercase();
@@ -113,6 +136,13 @@ pub fn config_from_settings(s: &Settings, data_dir: Option<PathBuf>) -> EngineCo
         data_dir,
         elevated: sys::is_elevated(),
         refresh_loaded: true,
+        follow_drives: Some(RootSource {
+            drives: volumes::mask,
+            roots: {
+                let s = s.clone();
+                Arc::new(move || roots_from_settings(&s))
+            },
+        }),
     }
 }
 
@@ -205,6 +235,8 @@ pub struct SearchResults {
     pub hits: Arc<Vec<Hit>>,
     /// Index epoch the hits belong to.
     pub epoch: u64,
+    /// Index layout the hits belong to (see [`Index::layout`]).
+    pub layout: u64,
     pub took: Duration,
     /// Parse error, if the query could not be understood.
     pub error: Option<String>,
@@ -252,11 +284,9 @@ impl Row {
 
 /// Reads the display data of a hit.
 pub fn row_of(index: &Index, hit: Hit) -> Row {
-    let Some(vol) = index.volumes.get(hit.vol as usize) else {
-        return Row::default();
-    };
-    match vol.entry(hit.slot).filter(|e| e.is_live()) {
-        Some(e) => Row {
+    let (vol, entry) = (index.volumes.get(hit.vol as usize), index.entry(hit));
+    match vol.zip(entry) {
+        Some((vol, e)) => Row {
             name: vol.name_of(e).to_string(),
             dir: vol.parent_path(hit.slot),
             size: e.size,
@@ -289,6 +319,7 @@ struct SearchState {
 struct Shared {
     status: Mutex<EngineStatus>,
     epoch: AtomicU64,
+    layout: AtomicU64,
     wake: Box<dyn Fn() + Send + Sync>,
     /// Whether `content:` searches may read files. Off for an engine over a
     /// fixed index (the demo), whose files are invented.
@@ -310,6 +341,17 @@ struct ChangedPaths {
 const CHANGED_LIMIT: usize = 4096;
 
 impl Shared {
+    /// The index changed: tells whoever compares epochs. With `renumbered`,
+    /// hits from before are void.
+    fn bump(&self, index: &mut Index, renumbered: bool) {
+        index.epoch += 1;
+        if renumbered {
+            index.layout += 1;
+            self.layout.store(index.layout, Ordering::Relaxed);
+        }
+        self.epoch.store(index.epoch, Ordering::Relaxed);
+    }
+
     fn note_changed(&self, path: String) {
         let mut c = self.changed.lock().unwrap();
         if c.paths.len() >= CHANGED_LIMIT {
@@ -350,6 +392,8 @@ enum Begun {
         hits: Vec<Hit>,
         content: Option<query::ContentJob>,
         started: Instant,
+        /// Epoch and layout of the index the hits were found in.
+        at: (u64, u64),
     },
 }
 
@@ -367,6 +411,7 @@ fn begin_search(index: &Index, req: &SearchRequest, cancel: &AtomicBool) -> Begu
                 id: req.id,
                 hits: Arc::new(Vec::new()),
                 epoch: index.epoch,
+                layout: index.layout,
                 took: started.elapsed(),
                 error: Some(e),
                 total_bytes: 0,
@@ -377,6 +422,7 @@ fn begin_search(index: &Index, req: &SearchRequest, cancel: &AtomicBool) -> Begu
             }))
         }
     };
+    let at = (index.epoch, index.layout);
     let hits = query::search(index, &query, cancel);
     if cancel.load(Ordering::Relaxed) {
         return Begun::Done(None);
@@ -388,6 +434,7 @@ fn begin_search(index: &Index, req: &SearchRequest, cancel: &AtomicBool) -> Begu
             hits: Vec::new(),
             content: Some(job),
             started,
+            at,
         };
     }
     if needs_ratings(&query, req) {
@@ -396,6 +443,7 @@ fn begin_search(index: &Index, req: &SearchRequest, cancel: &AtomicBool) -> Begu
             hits,
             content: None,
             started,
+            at,
         };
     }
     Begun::Done(finish_search(
@@ -405,6 +453,7 @@ fn begin_search(index: &Index, req: &SearchRequest, cancel: &AtomicBool) -> Begu
         hits,
         Extra::default(),
         started,
+        at,
         cancel,
     ))
 }
@@ -432,6 +481,7 @@ fn complete_search(
     hits: Vec<Hit>,
     content: Option<query::ContentJob>,
     started: Instant,
+    at: (u64, u64),
     read_files: bool,
     ratings: &Ratings,
     cancel: &AtomicBool,
@@ -477,7 +527,7 @@ fn complete_search(
             let mut parts = Some((q, early_hits, early));
             with_index(&mut |idx| {
                 if let Some((q, h, x)) = parts.take() {
-                    out = finish_search(idx, req, q, h, x, started, cancel);
+                    out = finish_search(idx, req, q, h, x, started, at, cancel);
                 }
             });
             if let Some(mut r) = out {
@@ -508,22 +558,36 @@ fn complete_search(
     let mut out = None;
     with_index(&mut |idx| {
         if let (Some(q), Some(h), Some(x)) = (query.take(), hits.take(), extra.take()) {
-            out = finish_search(idx, req, q, h, x, started, cancel);
+            out = finish_search(idx, req, q, h, x, started, at, cancel);
         }
     });
     out
 }
 
-/// The last part of a search: totals and sorting.
+/// The last part of a search: totals and sorting. `at` is the epoch and the
+/// layout of the index when the hits were found.
+#[allow(clippy::too_many_arguments)]
 fn finish_search(
     index: &Index,
     req: &SearchRequest,
     query: query::Query,
     mut hits: Vec<Hit>,
-    extra: Extra,
+    mut extra: Extra,
     started: Instant,
+    at: (u64, u64),
     cancel: &AtomicBool,
 ) -> Option<SearchResults> {
+    if index.epoch != at.0 {
+        // The index moved on while files were being read: files that are
+        // gone (or whose slot was given to another file) are left out.
+        let alive: Vec<bool> = hits.iter().map(|h| index.entry(*h).is_some()).collect();
+        let mut keep = alive.iter();
+        hits.retain(|_| *keep.next().unwrap_or(&false));
+        if let Some(stars) = &mut extra.stars {
+            let mut keep = alive.iter();
+            stars.retain(|_| *keep.next().unwrap_or(&false));
+        }
+    }
     let total_bytes = {
         use rayon::prelude::*;
         hits.par_iter()
@@ -547,7 +611,8 @@ fn finish_search(
     Some(SearchResults {
         id: req.id,
         hits: Arc::new(hits),
-        epoch: index.epoch,
+        epoch: at.0,
+        layout: at.1,
         took: started.elapsed(),
         error: None,
         total_bytes,
@@ -571,6 +636,7 @@ fn run_search(
             hits,
             content,
             started,
+            at,
         } => {
             let stop = AtomicBool::new(false);
             complete_search(
@@ -580,6 +646,7 @@ fn run_search(
                 hits,
                 content,
                 started,
+                at,
                 !ratings.is_demo(),
                 ratings,
                 cancel,
@@ -629,6 +696,7 @@ fn search_thread(index: Arc<RwLock<Index>>, slot: Arc<SearchSlot>, shared: Arc<S
                 hits,
                 content,
                 started,
+                at,
             } => {
                 // Reading files can take long: the index is not held meanwhile,
                 // so it keeps following the drives and the window stays quick.
@@ -648,6 +716,7 @@ fn search_thread(index: Arc<RwLock<Index>>, slot: Arc<SearchSlot>, shared: Arc<S
                     hits,
                     content,
                     started,
+                    at,
                     shared.read_files.load(Ordering::SeqCst),
                     &shared.ratings,
                     &slot.cancel,
@@ -684,6 +753,11 @@ impl Engine {
             vols: Vec::new(),
             last_save: Instant::now(),
             last_save_unix: 0,
+            next_gen: 1,
+            recheck: Vec::new(),
+            recheck_at: Instant::now(),
+            drives: 0,
+            drives_seen: Instant::now(),
         };
         let handle = std::thread::Builder::new()
             .name("findforge-index".into())
@@ -719,6 +793,7 @@ impl Engine {
         let shared = Arc::new(Shared {
             status: Mutex::new(EngineStatus::default()),
             epoch: AtomicU64::new(index.epoch),
+            layout: AtomicU64::new(index.layout),
             wake: Box::new(move || wake()),
             read_files: AtomicBool::new(false),
             ratings: ratings.clone(),
@@ -769,6 +844,35 @@ impl Engine {
     /// Counter that changes whenever the index changes.
     pub fn epoch(&self) -> u64 {
         self.shared.epoch.load(Ordering::Relaxed)
+    }
+
+    /// Counter that changes whenever hits from before became void (a drive
+    /// was scanned again, added or removed): search again at once.
+    pub fn layout(&self) -> u64 {
+        self.shared.layout.load(Ordering::Relaxed)
+    }
+
+    /// Finds items by full path in a result list: `(position in hits,
+    /// position in paths)`. For keeping a selection when hits became void.
+    pub fn locate(&self, hits: &[Hit], paths: &[String]) -> Vec<(usize, usize)> {
+        use rayon::prelude::*;
+        let mut by_name: std::collections::HashMap<&str, Vec<usize>> = Default::default();
+        for (i, p) in paths.iter().enumerate() {
+            by_name
+                .entry(p.rsplit('\\').next().unwrap_or(p))
+                .or_default()
+                .push(i);
+        }
+        let idx = self.index.read().unwrap();
+        hits.par_iter()
+            .enumerate()
+            .filter_map(|(pos, h)| {
+                let same_name = by_name.get(idx.name(*h))?;
+                let path = idx.path(*h);
+                let i = same_name.iter().find(|i| paths[**i] == path)?;
+                Some((pos, *i))
+            })
+            .collect()
     }
 
     pub fn status(&self) -> EngineStatus {
@@ -879,11 +983,21 @@ impl Engine {
         self.send(Msg::Save);
     }
 
-    /// Tells the engine that the program itself changed a file (rename,
-    /// delete), so results update at once even on volumes that are only
-    /// rescanned periodically. `path` is the full path before the change.
+    /// Tells the engine that `path` was probably deleted or moved away, so
+    /// results update at once even on volumes that are only rescanned
+    /// periodically. An item that still exists stays in the index (it is
+    /// looked at again for a few seconds: Explorer may still be working).
     pub fn note_removed(&self, path: &str) {
         self.send(Msg::Removed(path.to_string()));
+    }
+
+    /// Tells the engine that the program renamed `from` to `to` (full paths
+    /// in the same folder).
+    pub fn note_renamed(&self, from: &str, to: &str) {
+        self.send(Msg::Renamed {
+            from: from.to_string(),
+            to: to.to_string(),
+        });
     }
 
     /// Stops all threads, saving changed indexes first. Blocks briefly.
@@ -926,6 +1040,10 @@ enum Msg {
     Rescan(Option<String>),
     Save,
     Removed(String),
+    Renamed {
+        from: String,
+        to: String,
+    },
     Shutdown(Sender<()>),
     Loaded {
         root: String,
@@ -965,7 +1083,10 @@ struct Vol {
     last_update: u64,
     last_scan: Instant,
     from_disk: bool,
+    /// Shown on the Index page until the next full scan succeeds.
     note: String,
+    /// Why the slower method is in use; stays until it is tried again.
+    method_note: String,
     rescan_wanted: bool,
 }
 
@@ -977,12 +1098,27 @@ struct Manager {
     vols: Vec<Vol>,
     last_save: Instant,
     last_save_unix: u64,
+    /// Never the same for two scans, so that late messages of a drive that
+    /// was removed and added again are recognised.
+    next_gen: u64,
+    /// Paths reported as removed that still existed, and until when to look.
+    recheck: Vec<(String, Instant)>,
+    recheck_at: Instant,
+    /// Drive letters present, and when they were last looked at.
+    drives: u32,
+    drives_seen: Instant,
 }
 
 /// Changed indexes are written on exit and, as a safety net, once an hour:
 /// a large index is tens of megabytes, too much to rewrite every few minutes.
 const AUTOSAVE: Duration = Duration::from_secs(3600);
 const TICK: Duration = Duration::from_millis(400);
+/// How often plugged and unplugged drives are looked for.
+const DRIVES_EVERY: Duration = Duration::from_secs(3);
+/// How long a reported removal is waited for.
+const RECHECK_FOR: Duration = Duration::from_secs(15);
+/// Most paths looked at again and again.
+const RECHECK_MAX: usize = 200;
 
 /// File name of the saved index of a root.
 pub fn index_file_name(root: &str) -> String {
@@ -1023,6 +1159,9 @@ impl Manager {
     }
 
     fn run(mut self, rx: Receiver<Msg>) {
+        if let Some(source) = &self.config.follow_drives {
+            self.drives = (source.drives)();
+        }
         let roots = self.config.roots.clone();
         for spec in roots {
             self.add_volume(spec);
@@ -1030,18 +1169,7 @@ impl Manager {
         self.publish();
         loop {
             match rx.recv_timeout(TICK) {
-                Ok(Msg::Shutdown(done)) => {
-                    for v in &mut self.vols {
-                        if let Some(c) = v.scan_cancel.take() {
-                            c.store(true, Ordering::SeqCst);
-                        }
-                        v.watcher = None;
-                        v.journal = None;
-                    }
-                    self.save_dirty();
-                    let _ = done.send(());
-                    return;
-                }
+                Ok(Msg::Shutdown(done)) => return self.stop(done),
                 Ok(msg) => self.handle(msg),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -1049,14 +1177,30 @@ impl Manager {
             // Drain whatever else is waiting before doing periodic work.
             while let Ok(msg) = rx.try_recv() {
                 if let Msg::Shutdown(done) = msg {
-                    self.save_dirty();
-                    let _ = done.send(());
-                    return;
+                    return self.stop(done);
                 }
                 self.handle(msg);
             }
             self.tick();
         }
+    }
+
+    /// Stops scans and watchers and saves what changed.
+    fn stop(mut self, done: Sender<()>) {
+        for v in &mut self.vols {
+            if let Some(c) = v.scan_cancel.take() {
+                c.store(true, Ordering::SeqCst);
+            }
+            v.watcher = None;
+            v.journal = None;
+        }
+        self.save_dirty();
+        let _ = done.send(());
+    }
+
+    fn new_gen(&mut self) -> u64 {
+        self.next_gen += 1;
+        self.next_gen
     }
 
     fn vol_pos(&self, root: &str) -> Option<usize> {
@@ -1073,9 +1217,10 @@ impl Manager {
     fn add_volume(&mut self, spec: RootSpec) {
         let desired = self.desired_kind(&spec);
         let root = spec.root.clone();
+        let gen = self.new_gen();
         self.vols.push(Vol {
             spec,
-            gen: 1,
+            gen,
             state: VolState::Loading,
             desired,
             scan_cancel: None,
@@ -1087,16 +1232,13 @@ impl Manager {
             last_scan: Instant::now(),
             from_disk: false,
             note: String::new(),
+            method_note: String::new(),
             rescan_wanted: false,
         });
         let (tx, file) = (self.tx.clone(), self.file_for(&root));
         std::thread::spawn(move || {
             let store = file.and_then(|f| VolumeStore::load(&f).ok()).map(Box::new);
-            let _ = tx.send(Msg::Loaded {
-                root,
-                gen: 1,
-                store,
-            });
+            let _ = tx.send(Msg::Loaded { root, gen, store });
         });
     }
 
@@ -1111,8 +1253,7 @@ impl Manager {
             let mut idx = self.index.write().unwrap();
             if let Some(i) = Self::store_pos(&idx, root) {
                 idx.volumes.remove(i);
-                idx.epoch += 1;
-                self.shared.epoch.store(idx.epoch, Ordering::Relaxed);
+                self.shared.bump(&mut idx, true);
             }
         }
         if let Some(f) = self.file_for(root) {
@@ -1133,11 +1274,13 @@ impl Manager {
                     // A manual rescan retries the fast method too.
                     self.vols[i].desired = self.desired_kind(&self.vols[i].spec.clone());
                     self.vols[i].note.clear();
+                    self.vols[i].method_note.clear();
                     self.start_scan(i);
                 }
             }
             Msg::Save => self.save_dirty(),
-            Msg::Removed(path) => self.removed(&path),
+            Msg::Removed(path) => self.removed(path),
+            Msg::Renamed { from, to } => self.renamed(&from, &to),
             Msg::Loaded { root, gen, store } => self.loaded(&root, gen, store),
             Msg::Progress { root, gen, found } => {
                 if let Some(i) = self.vol_pos(&root) {
@@ -1165,15 +1308,14 @@ impl Manager {
         let excludes_changed = config.excludes != self.config.excludes;
         let elevated_changed = config.elevated != self.config.elevated;
         self.config = config;
+        // A drive letter that now belongs to another disk is a new volume.
         let gone: Vec<String> = self
             .vols
             .iter()
             .filter(|v| {
-                !self
-                    .config
-                    .roots
-                    .iter()
-                    .any(|r| same_root(&r.root, &v.spec.root))
+                !self.config.roots.iter().any(|r| {
+                    same_root(&r.root, &v.spec.root) && (r.serial == v.spec.serial || !r.is_drive)
+                })
             })
             .map(|v| v.spec.root.clone())
             .collect();
@@ -1184,8 +1326,12 @@ impl Manager {
             match self.vol_pos(&spec.root) {
                 None => self.add_volume(spec),
                 Some(i) => {
-                    self.vols[i].spec = spec;
+                    // (Nothing is known about a share that is offline now.)
+                    if !spec.fs.is_empty() {
+                        self.vols[i].spec = spec;
+                    }
                     if excludes_changed || elevated_changed {
+                        self.vols[i].method_note.clear();
                         self.vols[i].desired = self.desired_kind(&self.vols[i].spec.clone());
                         self.start_scan(i);
                     }
@@ -1196,13 +1342,13 @@ impl Manager {
 
     fn install(&mut self, i: usize, mut store: VolumeStore) {
         store.excludes = self.config.excludes.clone();
+        store.restamp();
         let mut idx = self.index.write().unwrap();
         match Self::store_pos(&idx, &self.vols[i].spec.root) {
             Some(p) => idx.volumes[p] = store,
             None => idx.volumes.push(store),
         }
-        idx.epoch += 1;
-        self.shared.epoch.store(idx.epoch, Ordering::Relaxed);
+        self.shared.bump(&mut idx, true);
         drop(idx);
         self.vols[i].state = VolState::Ready;
     }
@@ -1280,8 +1426,9 @@ impl Manager {
         if kind != VolumeKind::NtfsWalk {
             self.vols[i].watcher = None;
         }
+        let gen = self.new_gen();
         let v = &mut self.vols[i];
-        v.gen += 1;
+        v.gen = gen;
         v.pending.clear();
         v.rescan_wanted = false;
         v.journal = None;
@@ -1291,7 +1438,7 @@ impl Manager {
         }
         let cancel = Arc::new(AtomicBool::new(false));
         v.scan_cancel = Some(cancel.clone());
-        let (tx, gen, excludes) = (self.tx.clone(), v.gen, self.config.excludes.clone());
+        let (tx, excludes) = (self.tx.clone(), self.config.excludes.clone());
         std::thread::Builder::new()
             .name("findforge-scan".into())
             .spawn(move || {
@@ -1350,7 +1497,7 @@ impl Manager {
                 if kind == VolumeKind::NtfsMft {
                     // No rights (or an unusual volume): fall back to the walk.
                     self.vols[i].desired = VolumeKind::NtfsWalk;
-                    self.vols[i].note = format!(
+                    self.vols[i].method_note = format!(
                         "Fast indexing was not possible ({e}) Using the folder walk instead."
                     );
                     self.start_scan(i);
@@ -1387,6 +1534,8 @@ impl Manager {
                 v.from_disk = false;
                 v.dirty = true;
                 v.last_update = sys::now_unix();
+                // Whatever went wrong before is over.
+                v.note.clear();
                 if kind == VolumeKind::NtfsMft {
                     match Journal::open(root) {
                         Ok(j) => v.journal = Some(j),
@@ -1466,8 +1615,7 @@ impl Manager {
                     store.sweep_orphans();
                 }
                 if changed {
-                    idx.epoch += 1;
-                    self.shared.epoch.store(idx.epoch, Ordering::Relaxed);
+                    self.shared.bump(&mut idx, false);
                 }
             }
         }
@@ -1504,33 +1652,106 @@ impl Manager {
         }
     }
 
-    /// The program itself removed or renamed `path`: drop it from the index
-    /// of volumes that would otherwise only notice at the next rescan.
-    fn removed(&mut self, path: &str) {
-        self.shared.ratings.invalidate(path);
-        let mut idx = self.index.write().unwrap();
-        let mut hit = None;
-        for (p, store) in idx.volumes.iter().enumerate() {
-            if store.meta.kind == VolumeKind::Walk {
-                if let Some(slot) = store.resolve_path(path) {
-                    hit = Some((p, slot));
-                    break;
+    /// The entry of `path` on a volume that does not report changes by
+    /// itself: (number of the volume in `vols`, in the index, slot).
+    fn find_unwatched(&self, idx: &Index, path: &str) -> Option<(usize, usize, u32)> {
+        self.vols.iter().enumerate().find_map(|(i, v)| {
+            if v.journal.is_some() || v.watcher.is_some() {
+                return None;
+            }
+            let p = Self::store_pos(idx, &v.spec.root)?;
+            let slot = idx.volumes[p].resolve_path(path)?;
+            (slot != 0).then_some((i, p, slot))
+        })
+    }
+
+    fn removed(&mut self, path: String) {
+        self.removed_until(path, Instant::now() + RECHECK_FOR);
+    }
+
+    /// `path` was reported as deleted or moved away: drop it from volumes
+    /// that would only notice at the next rescan, once it really is gone.
+    fn removed_until(&mut self, path: String, until: Instant) {
+        self.shared.ratings.invalidate(&path);
+        let index = self.index.clone();
+        let found = self.find_unwatched(&index.read().unwrap(), &path);
+        let Some((i, p, slot)) = found else { return };
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => {
+                if self.recheck.len() < RECHECK_MAX {
+                    self.recheck.push((path, until));
                 }
+                return;
             }
         }
-        if let Some((p, slot)) = hit {
-            if slot != 0 {
-                idx.volumes[p].remove_slot(slot);
-                idx.epoch += 1;
-                self.shared.epoch.store(idx.epoch, Ordering::Relaxed);
-                drop(idx);
-                (self.shared.wake)();
-            }
+        {
+            let mut idx = index.write().unwrap();
+            idx.volumes[p].remove_slot(slot);
+            self.shared.bump(&mut idx, false);
         }
+        if self.vols[i].scan_cancel.is_some() {
+            self.vols[i].pending.push(Change::DeletePath { path });
+        }
+        self.vols[i].dirty = true;
+        (self.shared.wake)();
+    }
+
+    /// The program renamed a file: show the new name at once, also on
+    /// volumes that would only notice at the next rescan.
+    fn renamed(&mut self, from: &str, to: &str) {
+        self.shared.ratings.invalidate(from);
+        let index = self.index.clone();
+        let found = self.find_unwatched(&index.read().unwrap(), from);
+        let (Some((i, p, slot)), Some(name)) = (found, to.rsplit('\\').next()) else {
+            return;
+        };
+        {
+            let mut idx = index.write().unwrap();
+            idx.volumes[p].rename_slot(slot, name);
+            self.shared.bump(&mut idx, false);
+        }
+        // A scan that is running may have read the old name already.
+        if self.vols[i].scan_cancel.is_some() {
+            self.vols[i].rescan_wanted = true;
+        }
+        self.vols[i].dirty = true;
+        (self.shared.wake)();
+    }
+
+    /// Indexes drives that were plugged in and drops those that are gone.
+    fn follow_drives(&mut self) {
+        let Some(source) = self.config.follow_drives.clone() else {
+            return;
+        };
+        if self.drives_seen.elapsed() < DRIVES_EVERY {
+            return;
+        }
+        self.drives_seen = Instant::now();
+        let mask = (source.drives)();
+        if mask == self.drives {
+            return;
+        }
+        self.drives = mask;
+        let config = EngineConfig {
+            roots: (source.roots)(),
+            ..self.config.clone()
+        };
+        self.configure(config);
+        self.publish();
     }
 
     fn tick(&mut self) {
         let mut publish = false;
+        self.follow_drives();
+        if self.recheck_at.elapsed() > Duration::from_millis(1500) {
+            self.recheck_at = Instant::now();
+            for (path, until) in std::mem::take(&mut self.recheck) {
+                if Instant::now() < until {
+                    self.removed_until(path, until);
+                }
+            }
+        }
         for i in 0..self.vols.len() {
             // Change journal.
             if self.vols[i].journal.is_some() && self.vols[i].scan_cancel.is_none() {
@@ -1635,8 +1856,8 @@ impl Manager {
             let mut idx = self.index.write().unwrap();
             if let Some(p) = Self::store_pos(&idx, &root) {
                 idx.volumes[p].compact();
-                idx.epoch += 1;
-                self.shared.epoch.store(idx.epoch, Ordering::Relaxed);
+                idx.volumes[p].restamp();
+                self.shared.bump(&mut idx, true);
             }
             drop(idx);
             (self.shared.wake)();
@@ -1694,7 +1915,11 @@ impl Manager {
                 scanned_unix: store.map(|s| s.meta.scanned_unix).unwrap_or(0),
                 scan_ms: store.map(|s| s.meta.scan_ms).unwrap_or(0),
                 from_disk: v.from_disk,
-                note: v.note.clone(),
+                note: [v.method_note.as_str(), v.note.as_str()]
+                    .into_iter()
+                    .filter(|n| !n.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" "),
             });
         }
         drop(idx);
@@ -1784,6 +2009,7 @@ mod tests {
         Index {
             volumes: vec![b.finish(&Excludes::default(), true)],
             epoch: 7,
+            ..Default::default()
         }
     }
 
@@ -1834,7 +2060,11 @@ mod tests {
             vec!["C:\\Photos\\beach.jpg", "C:\\Photos\\city.jpg"]
         );
         // A stale hit resolves to a row that does not exist.
-        let gone = engine.rows(&[Hit { vol: 0, slot: 9999 }]);
+        let gone = engine.rows(&[Hit {
+            vol: 0,
+            slot: 9999,
+            gen: 0,
+        }]);
         assert!(!gone[0].exists);
         engine.shutdown();
     }
@@ -1923,6 +2153,7 @@ mod tests {
         let index = Index {
             volumes: vec![b.finish(&Excludes::default(), true)],
             epoch: 1,
+            ..Default::default()
         };
         let ratings = Ratings::files(None);
         let mut req = request(1, "");
@@ -1936,6 +2167,7 @@ mod tests {
             hits,
             content,
             started,
+            at,
         } = begin_search(&index, &req, &cancel)
         else {
             panic!("a rating sort reads ratings");
@@ -1948,6 +2180,7 @@ mod tests {
             hits,
             content,
             started,
+            at,
             true,
             &ratings,
             &cancel,
@@ -1961,6 +2194,225 @@ mod tests {
         assert_eq!(early[0].hits.len(), 4, "everything is listed at once");
         assert!(!done.provisional);
         assert_eq!(done.hits.len(), 4);
+    }
+
+    /// Files that go away while ratings are read leave the list together
+    /// with their stars, and the results say which index they belong to.
+    #[test]
+    fn slow_searches_drop_files_that_went_away_meanwhile() {
+        let mut index = tiny_index();
+        let hits = search_now(&index, &request(1, "jpg")).hits.to_vec();
+        let at = (index.epoch, index.layout);
+        index.volumes[0].remove_slot(hits[0].slot);
+        index.epoch += 1;
+        let mut req = request(1, "jpg");
+        req.sort = SortKey::Rating;
+        let query = query::parse("jpg", None, &req.options, now()).unwrap();
+        let extra = Extra {
+            stars: Some(vec![5, 3]),
+            ..Default::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        let r = finish_search(
+            &index,
+            &req,
+            query,
+            hits.clone(),
+            extra,
+            started,
+            at,
+            &cancel,
+        );
+        let r = r.unwrap();
+        assert_eq!(*r.hits, hits[1..]);
+        assert_eq!((r.epoch, r.layout), at);
+    }
+
+    fn temp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("findforge-engine-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn wait(what: &str, ok: impl Fn() -> bool) {
+        let started = Instant::now();
+        while !ok() {
+            assert!(
+                started.elapsed() < Duration::from_secs(40),
+                "timed out: {what}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A folder indexed the way a FAT or network drive is: no live updates.
+    fn unwatched(dir: &Path) -> RootSpec {
+        RootSpec {
+            root: dir.to_string_lossy().into_owned(),
+            is_drive: false,
+            fs: "FAT32".into(),
+            label: String::new(),
+            serial: 7,
+        }
+    }
+
+    fn config(roots: Vec<RootSpec>) -> EngineConfig {
+        EngineConfig {
+            roots,
+            excludes: Excludes::default(),
+            rescan_minutes: 600,
+            data_dir: None,
+            elevated: false,
+            refresh_loaded: true,
+            follow_drives: None,
+        }
+    }
+
+    fn find(engine: &Engine, text: &str) -> Vec<Hit> {
+        let idx = engine.index().read().unwrap();
+        search_now(&idx, &request(1, text)).hits.to_vec()
+    }
+
+    /// Selecting a file and pressing Del after the drive was scanned again
+    /// must never reach another file that got the same slot number.
+    #[test]
+    fn hits_from_before_a_rescan_never_name_another_file() {
+        let dir = temp("rescan");
+        for n in ["b.txt", "c.txt", "d.txt"] {
+            std::fs::write(dir.join(n), n).unwrap();
+        }
+        let engine = Engine::start(config(vec![unwatched(&dir)]), Box::new(|| {}));
+        wait("first scan", || find(&engine, "txt").len() == 3);
+        let old = find(&engine, "txt");
+        let paths = engine.paths(&old);
+        let layout = engine.layout();
+        // The new scan finds one more file, first in the folder.
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+        engine.rescan(None);
+        wait("the rescan", || find(&engine, "txt").len() == 4);
+        assert_ne!(engine.layout(), layout, "the window must search again");
+        assert!(engine.paths(&old).is_empty());
+        assert!(engine.rows(&old).iter().all(|r| !r.exists));
+        // The same files are found again by path.
+        let new = find(&engine, "txt");
+        let mut found: Vec<String> = engine
+            .locate(&new, &paths)
+            .into_iter()
+            .map(|(pos, i)| {
+                assert_eq!(engine.paths(&[new[pos]]), [paths[i].clone()]);
+                paths[i].clone()
+            })
+            .collect();
+        found.sort();
+        assert_eq!(found, paths);
+        engine.shutdown();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn removals_and_renames_show_at_once_on_drives_without_live_updates() {
+        let dir = temp("removed");
+        for n in ["keep.txt", "bin.txt", "old name.doc"] {
+            std::fs::write(dir.join(n), n).unwrap();
+        }
+        let p = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        let engine = Engine::start(config(vec![unwatched(&dir)]), Box::new(|| {}));
+        wait("first scan", || find(&engine, "file:").len() == 3);
+        assert!(!engine.status().volumes[0].live);
+        // Reported as deleted, but the user cancelled: it stays.
+        engine.note_removed(&p("keep.txt"));
+        std::fs::remove_file(p("bin.txt")).unwrap();
+        engine.note_removed(&p("bin.txt"));
+        wait("the deletion", || find(&engine, "bin").is_empty());
+        assert_eq!(find(&engine, "keep").len(), 1, "it still exists");
+        // Explorer finishes a moment later: noticed too.
+        std::fs::remove_file(p("keep.txt")).unwrap();
+        wait("the late deletion", || find(&engine, "keep").is_empty());
+        // Renamed: the new name, extension included, and the same hit.
+        let hit = find(&engine, "old");
+        std::fs::rename(p("old name.doc"), p("new name.pdf")).unwrap();
+        engine.note_renamed(&p("old name.doc"), &p("new name.pdf"));
+        wait("the new name", || {
+            find(&engine, "\"new name\" ext:pdf").len() == 1
+        });
+        assert!(find(&engine, "old").is_empty());
+        assert_eq!(engine.paths(&hit), [p("new name.pdf")]);
+        engine.shutdown();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_rescan_is_forgotten_once_one_succeeds() {
+        let dir = temp("note");
+        let away = dir.with_extension("away");
+        let _ = std::fs::remove_dir_all(&away);
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+        let engine = Engine::start(config(vec![unwatched(&dir)]), Box::new(|| {}));
+        wait("first scan", || find(&engine, "a.txt").len() == 1);
+        std::fs::rename(&dir, &away).unwrap();
+        engine.rescan(None);
+        wait("the failure", || {
+            !engine.status().volumes[0].note.is_empty()
+        });
+        assert_eq!(find(&engine, "a.txt").len(), 1, "the old index stays");
+        std::fs::rename(&away, &dir).unwrap();
+        // (Not through `rescan`, which clears the note by itself.)
+        let mut c = config(vec![unwatched(&dir)]);
+        c.excludes = Excludes::new(&[], &["*.bak".to_string()]);
+        engine.reconfigure(c);
+        wait("the success", || engine.status().volumes[0].note.is_empty());
+        engine.shutdown();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn drives_plugged_in_later_are_indexed_and_unplugged_ones_dropped() {
+        static DRIVES: AtomicU64 = AtomicU64::new(1);
+        let (a, b) = (temp("drive-a"), temp("drive-b"));
+        std::fs::write(a.join("on a.txt"), "a").unwrap();
+        std::fs::write(b.join("on b.txt"), "b").unwrap();
+        let (sa, sb) = (unwatched(&a), unwatched(&b));
+        let mut c = config(vec![sa.clone()]);
+        c.follow_drives = Some(RootSource {
+            drives: || DRIVES.load(Ordering::SeqCst) as u32,
+            roots: Arc::new(move || match DRIVES.load(Ordering::SeqCst) {
+                3 => vec![sa.clone(), sb.clone()],
+                _ => vec![sb.clone()],
+            }),
+        });
+        let engine = Engine::start(c, Box::new(|| {}));
+        wait("the first drive", || find(&engine, "txt").len() == 1);
+        DRIVES.store(3, Ordering::SeqCst);
+        wait("the second drive", || find(&engine, "txt").len() == 2);
+        let on_b = find(&engine, "\"on b\"");
+        DRIVES.store(2, Ordering::SeqCst);
+        wait("the first to go", || find(&engine, "txt").len() == 1);
+        // The other drive moved up in the index: old hits must not follow.
+        assert_eq!(find(&engine, "\"on b\"").len(), 1);
+        assert!(engine.paths(&on_b).is_empty());
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn a_folder_inside_another_listed_one_is_indexed_once() {
+        let s = Settings {
+            index_fixed_drives: false,
+            folders: vec![
+                "Q:\\Work\\Reports".into(),
+                "Q:\\Workshop".into(),
+                "q:\\work\\".into(),
+            ],
+            ..Default::default()
+        };
+        let roots: Vec<String> = roots_from_settings(&s)
+            .into_iter()
+            .map(|r| r.root)
+            .collect();
+        assert_eq!(roots, ["q:\\work", "Q:\\Workshop"]);
     }
 
     #[test]

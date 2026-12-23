@@ -250,6 +250,16 @@ pub fn is_text_ext(ext: &str) -> bool {
 }
 
 fn load(path: &str, ext: &str, size: u64, thumbnails: bool) -> Content {
+    let access = crate::thumbs::access_for(path);
+    if access == crate::thumbs::Access::CacheOnly && (is_image_ext(ext) || is_text_ext(ext)) {
+        // Kept online only (OneDrive): opening it would download it.
+        return thumbnails
+            .then(|| shell_preview(path, ext))
+            .flatten()
+            .unwrap_or_else(|| {
+                Content::Nothing("This file is kept online. Open it to download it.".into())
+            });
+    }
     if is_image_ext(ext) {
         let decoded = if size > MAX_IMAGE_BYTES {
             None
@@ -325,7 +335,6 @@ fn load(path: &str, ext: &str, size: u64, thumbnails: bool) -> Content {
     }
     if is_video_ext(ext) || icons::kind_of(ext, false) == icons::Kind::Picture {
         // No picture, but the facts may still be known.
-        let access = crate::thumbs::access_for(path);
         if access != crate::thumbs::Access::Skip {
             let facts = media_facts(&crate::thumbs::media_info(path, access), is_video_ext(ext));
             if !facts.is_empty() {
@@ -866,6 +875,21 @@ mod tests {
         std::fs::write(&bin, [1u8, 0, 2, 0]).unwrap();
         assert!(
             matches!(load(&bin.to_string_lossy(), "txt", 4, false), Content::Nothing(n) if !n.is_empty())
+        );
+        // Marked as kept online: never opened by the preview.
+        let online = dir.join("online.txt");
+        std::fs::write(&online, "secret").unwrap();
+        let wide: Vec<u16> = online.to_string_lossy().encode_utf16().chain([0]).collect();
+        // SAFETY: a NUL-terminated path of this test's own file.
+        unsafe {
+            windows::Win32::Storage::FileSystem::SetFileAttributesW(
+                windows::core::PCWSTR(wide.as_ptr()),
+                windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_OFFLINE,
+            )
+            .unwrap();
+        }
+        assert!(
+            matches!(load(&online.to_string_lossy(), "txt", 6, false), Content::Nothing(n) if n.contains("online"))
         );
         // A tiny PNG made on the spot.
         let png = dir.join("p.png");

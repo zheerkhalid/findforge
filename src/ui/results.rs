@@ -656,15 +656,17 @@ impl App {
         if self.demo_blocked() {
             return;
         }
-        let (tx, ctx) = (self.tx.clone(), self.pending_ctx.clone());
+        let (tx, ctx, window) = (self.tx.clone(), self.pending_ctx.clone(), self.hwnd);
         self.selected.clear();
         std::thread::spawn(move || {
             let n = paths.len();
-            match shell::recycle(&paths) {
+            let done = shell::recycle(window, &paths);
+            // Also after an error: some of them may be gone.
+            for p in paths {
+                let _ = tx.send(Msg::Removed(p));
+            }
+            match done {
                 Ok(()) => {
-                    for p in paths {
-                        let _ = tx.send(Msg::Removed(p));
-                    }
                     let _ = tx.send(Msg::Toast(
                         if n == 1 {
                             "Moved to the Recycle Bin.".into()
@@ -738,7 +740,7 @@ impl App {
                 paths.insert(0, c.clone());
             }
         }
-        let result = shell::context_menu(self.hwnd, &paths, true, true);
+        let result = shell::context_menu(self.hwnd, &paths, true, true, true);
         self.release_pointer = true;
         match result {
             Ok(shell::MenuChoice::ShowInFolder) => self.reveal_selected(),
@@ -767,8 +769,11 @@ impl App {
         if paths.is_empty() {
             return;
         }
-        if let Err(e) = shell::drag_out(self.hwnd, &paths) {
-            self.toast(e, true);
+        match shell::drag_out(self.hwnd, &paths) {
+            // Perhaps moved: the engine looks whether they are gone.
+            Ok(true) => paths.iter().for_each(|p| self.engine.note_removed(p)),
+            Ok(false) => {}
+            Err(e) => self.toast(e, true),
         }
         self.release_pointer = true;
     }
@@ -777,11 +782,56 @@ impl App {
     // Keyboard
     // ----------------------------------------------------------------------------------
 
+    fn enter_pressed(&mut self, m: egui::Modifiers) {
+        if m.alt {
+            self.show_properties();
+        } else if m.command {
+            self.reveal_selected();
+        } else {
+            if self.cursor.is_none() && self.hit_count() > 0 {
+                self.select_only(0);
+            }
+            self.open_selected();
+        }
+    }
+
+    /// Carries out an Enter pressed in the search box once the results are
+    /// those of the text in it.
+    fn open_when_ready(&mut self, ctx: &egui::Context) {
+        let Some(mut e) = self.pending_enter.take() else {
+            return;
+        };
+        if !e.holds(&self.search) {
+            return;
+        }
+        if self.results_current() {
+            self.enter_pressed(e.modifiers);
+        } else {
+            self.pending_enter = Some(e);
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+    }
+
     pub(super) fn results_keys(&mut self, ctx: &egui::Context) {
         use super::layout::Nav;
         let in_box = self.search_has_focus;
         // The suggestions under the search box take the arrows and Enter.
         let popup = in_box && self.assist_open();
+        self.open_when_ready(ctx);
+        // What has the keyboard, when it is not the search box: a text field
+        // or an open list keeps all keys, a button keeps Enter.
+        let (elsewhere, enter_elsewhere) = {
+            let focused = ctx.memory(|m| m.focused()).filter(|_| !in_box);
+            let text = focused.is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
+            let row = |id| {
+                ctx.read_response(id)
+                    .is_some_and(|r| self.results_area.contains_rect(r.rect))
+            };
+            (
+                text || (!in_box && ctx.memory(|m| m.any_popup_open())),
+                focused.is_some_and(|id| !row(id)),
+            )
+        };
         // Views: Ctrl+Shift+1…8 as in File Explorer; zoom with Ctrl+Plus,
         // Ctrl+Minus and Ctrl+0.
         let (view_key, zoom_in, zoom_out, zoom_reset, left, right) = ctx.input(|i| {
@@ -810,8 +860,8 @@ impl App {
                 plain_ctrl && (i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)),
                 plain_ctrl && i.key_pressed(Key::Minus),
                 plain_ctrl && i.key_pressed(Key::Num0),
-                i.key_pressed(Key::ArrowLeft) && !m.command,
-                i.key_pressed(Key::ArrowRight) && !m.command,
+                i.key_pressed(Key::ArrowLeft) && !m.command && !elsewhere,
+                i.key_pressed(Key::ArrowRight) && !m.command && !elsewhere,
             )
         });
         if let Some(n) = view_key.and_then(crate::settings::ViewMode::from_shortcut) {
@@ -842,6 +892,9 @@ impl App {
             )
         });
         let (m, down, up, pgdn, pgup, home, end, enter, f2, del, a, b, pkey) = i;
+        let [down, up, pgdn, pgup, home, end, enter, f2, del, a] =
+            [down, up, pgdn, pgup, home, end, enter, f2, del, a].map(|k| k && !elsewhere);
+        let enter = enter && !enter_elsewhere;
         let (down, up, enter) = if popup {
             (false, false, false)
         } else {
@@ -881,19 +934,15 @@ impl App {
                 }
             }
         }
-        if enter {
-            if m.alt {
-                self.show_properties();
-            } else if m.command {
-                self.reveal_selected();
-            } else {
-                if self.cursor.is_none() && self.hit_count() > 0 {
-                    self.select_only(0);
-                }
-                self.open_selected();
-                // Keep typing where the user left off.
-                self.focus_search = in_box;
-            }
+        if enter && in_box {
+            // The results may still be those of the text before the last key:
+            // wait for the ones of this text.
+            self.pending_enter = Some(super::app::PendingEnter::new(m));
+            // Keep typing where the user left off.
+            self.focus_search = true;
+            ctx.request_repaint();
+        } else if enter {
+            self.enter_pressed(m);
         }
         if f2 {
             self.start_rename();
@@ -915,7 +964,7 @@ impl App {
         let has_selection = !self.selected.is_empty() || self.cursor.is_some();
         if m.command && m.shift && ctx.input(|i| i.key_pressed(Key::C)) && has_selection {
             self.copy_paths();
-        } else if copy && has_selection && !in_box {
+        } else if copy && has_selection && !in_box && !elsewhere {
             self.copy_files();
         }
         // Typing anywhere goes to the search box.
@@ -1766,6 +1815,7 @@ impl App {
         }
 
         let full = ui.available_rect_before_wrap();
+        self.results_area = full;
         ui.set_clip_rect(full.intersect(ui.clip_rect()));
         if self.settings.view_mode != crate::settings::ViewMode::Details {
             self.grid_view(ui);

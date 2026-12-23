@@ -140,6 +140,10 @@ impl App {
         let geometry_changed = self.grid.is_some_and(|g| {
             g.cell_w != grid.cell_w || g.cell_h != grid.cell_h || g.lanes != grid.lanes
         });
+        if self.grid.is_some() && !geometry_changed && self.settings.view_mode == mode {
+            // Nothing moved: do not jump back there at some later change.
+            self.zoom_anchor = None;
+        }
         let anchored = self
             .zoom_anchor
             .filter(|(i, _)| *i < total && (geometry_changed || self.grid.is_none()));
@@ -673,6 +677,7 @@ impl App {
             if m.is_icon_grid() {
                 self.settings.icon_size = m.default_icon_size();
             }
+            self.zoom_anchor = None;
             self.scroll_to_cursor = true;
             self.save_settings();
         }

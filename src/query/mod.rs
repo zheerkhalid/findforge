@@ -454,6 +454,7 @@ pub fn search(index: &Index, query: &Query, cancel: &AtomicBool) -> Vec<Hit> {
                         if match_all || env.eval(&parsed.root, slot, e, scratch) {
                             out.push(Hit {
                                 vol: v as u16,
+                                gen: e.gen,
                                 slot,
                             });
                         }
