@@ -3,6 +3,12 @@
 All notable changes to FindForge are listed here, newest first.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [1.5.1] - 2026-12-23
+
+### Fixed
+
+- **FindForge closed by itself right after starting when the PC had been on for less than an hour**, for example when it starts together with Windows. A timer for the star ratings was set to one hour before now, a moment before the PC was switched on, which Windows' clock cannot express.
+
 ## [1.5.0] - 2026-12-23
 
 ### Added

@@ -5,6 +5,13 @@ use crate::query::{SearchOptions, SortKey};
 use std::path::{Path, PathBuf};
 
 #[test]
+fn the_first_pass_needs_no_time_before_the_pc_started() {
+    assert!(pass_due(None));
+    assert!(!pass_due(Some(Duration::from_secs(5))));
+    assert!(pass_due(Some(Duration::from_secs(21))));
+}
+
+#[test]
 fn stars_follow_file_explorer() {
     assert_eq!(stars(0), 0);
     assert_eq!(stars(1), 1);

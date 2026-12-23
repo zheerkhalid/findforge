@@ -2,6 +2,8 @@
 //!
 //! The logic lives in this library so that it can be unit-tested; `main.rs`
 //! only parses the command line and opens the window.
+// `Instant` starts when the PC does: going back further than that ends the app.
+#![warn(clippy::unchecked_time_subtraction)]
 pub mod cli;
 pub mod demo;
 pub mod desktop;

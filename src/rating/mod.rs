@@ -207,6 +207,12 @@ const CACHE_MAGIC: &[u8; 8] = b"FFRATE01";
 /// More cached ratings than this are not saved (the cache stays usable).
 const SAVE_LIMIT: usize = 4_000_000;
 
+/// Whether the kept folders may be looked through again: at once the first
+/// time, then not more often than every 20 seconds.
+fn pass_due(since_last: Option<Duration>) -> bool {
+    since_last.is_none_or(|d| d > Duration::from_secs(20))
+}
+
 impl Ratings {
     fn with_source(source: Source, file: Option<PathBuf>) -> Ratings {
         Ratings {
@@ -523,7 +529,7 @@ impl Ratings {
             // Low CPU and I/O priority: this must never get in the way.
             win::background_priority();
         }
-        let mut last_pass = Instant::now() - Duration::from_secs(3600);
+        let mut last_pass: Option<Instant> = None;
         loop {
             let (folders, paused) = {
                 let mut k = self.keep.lock().unwrap();
@@ -531,7 +537,7 @@ impl Ratings {
                     if k.stop {
                         return;
                     }
-                    let due = k.poke && last_pass.elapsed() > Duration::from_secs(20);
+                    let due = k.poke && pass_due(last_pass.map(|t| t.elapsed()));
                     if due && !k.paused && !k.folders.is_empty() {
                         k.poke = false;
                         break (k.folders.clone(), k.paused);
@@ -544,7 +550,7 @@ impl Ratings {
                 }
             };
             debug_assert!(!paused);
-            last_pass = Instant::now();
+            last_pass = Some(Instant::now());
             let candidates = {
                 let idx = index.read().unwrap();
                 self.files_in(&idx, &folders)

@@ -2654,8 +2654,12 @@ impl PendingEnter {
     /// Whether the key press still counts: not for long, and not after more
     /// was typed.
     pub fn holds(&mut self, text: &str) -> bool {
+        self.holds_after(text, self.at.elapsed())
+    }
+
+    fn holds_after(&mut self, text: &str, waited: Duration) -> bool {
         let same = self.text.get_or_insert_with(|| text.to_string()) == text;
-        same && self.at.elapsed() < Duration::from_secs(3)
+        same && waited < Duration::from_secs(3)
     }
 }
 
@@ -2845,7 +2849,6 @@ mod tests {
         let mut e = PendingEnter::new(egui::Modifiers::NONE);
         assert!(e.holds("report") && e.holds("report"));
         assert!(!e.holds("reports"));
-        e.at = Instant::now() - Duration::from_secs(4);
-        assert!(!e.holds("report"));
+        assert!(!e.holds_after("report", Duration::from_secs(4)));
     }
 }
